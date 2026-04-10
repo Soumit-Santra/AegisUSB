@@ -185,8 +185,8 @@ pip install -r requirements.txt
 ### Option 1: Clone from GitHub (Recommended)
 
 ```bash
-git clone https://github.com/Soumit-Santra/usb-forensic-scanner.git
-cd usb-forensic-scanner
+git clone https://github.com/Soumit-Santra/AegisUSB.git
+cd AegisUSB
 
 # Create virtual environment (recommended)
 python3 -m venv venv
