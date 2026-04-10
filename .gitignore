@@ -1,0 +1,104 @@
+
+# Python
+
+**pycache**/
+*.py[cod]
+*$py.class
+*.so
+
+# Python version
+
+.python-version
+
+# Virtual environments
+
+venv/
+env/
+ENV/
+.venv/
+
+# Pip / build
+
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Logs & runtime
+
+*.log
+logs/
+*.out
+
+# OS files
+
+.DS_Store
+Thumbs.db
+
+# IDE / Editor
+
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment variables 
+
+.env
+.env.*
+.env.local
+
+# API keys / secrets
+
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+secrets.json
+config.local.json
+
+# SQLite / databases
+
+*.db
+*.sqlite3
+
+# Forensic / scan outputs
+
+reports/
+output/
+exports/
+*.pdf
+
+# USB scan artifacts
+
+artifacts/
+evidence/
+
+# YARA compiled rules
+
+*.yarac
+
+# Coverage / testing
+
+.coverage
+htmlcov/
+.pytest_cache/
+.cache/
+.mypy_cache/
+
+# Jupyter
+
+.ipynb_checkpoints/
+
+# Temporary files
+
+tmp/
+temp/
+*.tmp
+
+# System-specific
+
+*.bak
+*.old

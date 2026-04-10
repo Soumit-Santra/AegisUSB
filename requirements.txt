@@ -1,0 +1,33 @@
+# Core Dependencies
+
+python-dotenv
+psutil
+wmi; platform_system == "Windows"
+
+
+# Optional Features (Auto-detected in code)
+
+# YARA support for file scanning
+yara-python
+
+# Windows-specific system access
+pywin32; platform_system == "Windows"
+
+# Network Intelligence (PCAP, DNS)
+scapy
+
+# Reporting (PDF)
+reportlab
+
+# External Intel (IP Reputation)
+requests
+
+# Performance (Optional)
+
+# Faster asyncio event loop (Linux/macOS only)
+uvloop; platform_system != "Windows"
+
+# Testing
+
+pytest
+pytest-asyncio
