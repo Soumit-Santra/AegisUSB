@@ -5,6 +5,7 @@ Analyzes the OS process list to identify processes spawned immediately
 following a USB device connection, focusing on high-risk interpreters and
 processes accessing the USB filesystem.
 """
+import os
 import psutil
 import logging
 from datetime import datetime
@@ -44,18 +45,29 @@ class ProcessCorrelator:
 
         drives = []
         if device.drive_letter:
-            drives = [
-                d.strip().rstrip("\\").upper()
-                for d in device.drive_letter.split(",")
-                if d.strip()
-            ]
+            for d in device.drive_letter.split(","):
+                s = d.strip()
+                if not s:
+                    continue
+                if os.name == "nt" or (len(s) >= 2 and s[1] == ":"):
+                    drives.append(s.rstrip("\\/").upper())
+                else:
+                    drives.append(s.rstrip("/") or "/")
+
+        def _matches_drive(path_str: str) -> bool:
+            if not path_str or not drives:
+                return False
+            if os.name == "nt":
+                up = path_str.upper()
+                return any(up.startswith(dr) for dr in drives)
+            return any(path_str == dr or path_str.startswith(dr.rstrip("/") + "/") for dr in drives)
 
         try:
             for proc in psutil.process_iter(["pid", "name", "exe", "create_time", "cmdline"]):
                 try:
                     info = proc.info
                     name_lo = (info.get("name") or "").lower()
-                    exe_up = (info.get("exe") or "").upper()
+                    exe_path = info.get("exe") or ""
                     create_ts = info.get("create_time", 0)
                     delta = create_ts - connect_ts
 
@@ -64,14 +76,13 @@ class ProcessCorrelator:
                         continue
 
                     is_risky = name_lo in self.HIGH_RISK_PROCS
-                    launched_from_usb = any(exe_up.startswith(dr) for dr in drives) if drives and exe_up else False
+                    launched_from_usb = _matches_drive(exe_path)
                     open_on_usb = []
 
                     if drives and (is_risky or launched_from_usb):
                         try:
                             for of in proc.open_files():
-                                p_up = of.path.upper()
-                                if any(p_up.startswith(dr) for dr in drives):
+                                if _matches_drive(of.path):
                                     open_on_usb.append(of.path)
                         except (psutil.NoSuchProcess, psutil.AccessDenied):
                             pass

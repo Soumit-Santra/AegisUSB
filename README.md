@@ -53,7 +53,7 @@ This tool is designed to help security professionals, incident responders, and s
 - **Service-Aware Device Classification** — Distinguishes `HID Device`, `USB Hub`, `USB Composite`, `Mass Storage`, and programmable `Microcontroller` VIDs (`239a`, `2e8a`, `2341`, `1b4f`, `16c0`, `303a`, `1a86`, `04d9`, `10c4`, `0403`, `03eb`)
 - **Compound BadUSB Correlation** — Links `HID` and `Mass Storage` interfaces sharing the same hardware `ContainerID`
 - **WMI / PowerShell Integration** — Live disk detection via `Win32_DiskDrive` → `Win32_DiskPartition` → `Win32_LogicalDisk` (resolving multi-partition drive letters and `Bootable` partition flags)
-- **Linux sysfs Scanning** — Full `/sys/bus/usb` device tree traversal via `LinuxDiscovery`
+- **Linux Discovery, Mounts, & Kernel History** — Enumerates live `/sys/bus/usb/devices` (including `bInterfaceClass` classification and compound HID+Storage BadUSB detection), resolves mounted USB filesystems via `lsblk` + `/sys/block` + `/proc/mounts`, reconstructs historical plug/removal timelines from `journalctl` / `/var/log/kern.log` / `/var/log/syslog`, and correlates `~/.local/share/recently-used.xbel` file access
 - **Official USB ID Database** — Resolves VID/PID via [usb.ids](http://www.linux-usb.org/usb.ids) with offline fallback, INF resource stripping, and 30+ common vendor hardcodes
 - **USB Enrichment & Recent LNK Attribution** — `_enrich_usb_info()` back-fills VID/PID/vendor data via `ParentIdPrefix`, `_add_mount_info()` maps `MountedDevices`, and `_scan_recent_lnk_artifacts()` correlates Windows `Recent\*.lnk` files referencing USB drive letters
 - **Multi-source Deduplication** — `_merge_devices()` normalizes PnP instance IDs without truncating port paths and merges registry + WMI metadata
@@ -90,7 +90,7 @@ This tool is designed to help security professionals, incident responders, and s
 
 - **60-Second Correlation Window** — Catches processes spawned right after USB insertion (with boot-time noise suppression within 90s of OS boot unless tied directly to USB files)
 - **High-Risk Process & USB Executable Tracking** — `powershell`, `cmd`, `wscript`, `mshta`, `certutil`, `netcat`, `python`, `curl`, `wget`, and executables launched directly from or opening files on USB drive letters
-- **Privacy-Safe HID Keystroke-Burst Detector** — In `--monitor` mode on Windows, tracks **only** inter-keystroke timing intervals (never key codes or typed text) to alert on synthetic BadUSB injection bursts (median interval `≤ 25 ms` / `≥ 40 keys/s`)
+- **Privacy-Safe HID Keystroke-Burst Detector** — In `--monitor` mode (Windows Win32 hook or Linux optional `evdev`), tracks **only** inter-keystroke timing intervals (never key codes or typed text) to alert on synthetic BadUSB injection bursts (median interval `≤ 25 ms` / `≥ 40 keys/s`)
 
 ### 🧬 Memory Forensics
 
@@ -100,7 +100,7 @@ This tool is designed to help security professionals, incident responders, and s
 
 ### 📡 Network Intelligence
 
-- **VID:PID to Interface Mapping** — Uses PowerShell `Win32_NetworkAdapter` CIM query to match hardware to OS interface names
+- **VID:PID to Interface Mapping** — Uses PowerShell `Win32_NetworkAdapter` CIM queries on Windows and `/sys/class/net/*/device` sysfs parent traversal on Linux to match hardware to OS interface names
 - **Bounded Packet Capture** — Scapy-based bounded PCAP on the matched interface (optional dependency)
 - **Malicious IP & DNS Tunnel Detection** — Cached AbuseIPDB reputation checks on public source/destination IPs and high-length subdomain heuristics
 
@@ -129,7 +129,7 @@ This tool is designed to help security professionals, incident responders, and s
 - **HTML & PDF Forensic Reports** — XSS/XML-escaped styled HTML dashboard and ReportLab PDF report
 - **JSON & Plain Text Logs** — Machine-readable dataclass JSON and plain-text logs
 - **SIEM Webhook Integration** — `send_to_siem()` supports HTTP forwarding when `SIEM_WEBHOOK_URL` is configured
-- **Real-time Monitoring Mode** — WMI `Win32_USBControllerDevice` event watcher + privacy-safe keystroke-burst detector on Windows (polling fallback on Linux)
+- **Real-time Monitoring Mode** — WMI `Win32_USBControllerDevice` watcher on Windows and `pyudev` netlink monitor (with 2s diff-polling fallback) on Linux, paired with the privacy-safe keystroke-burst detector
 
 ### 🔗 External Intelligence
 

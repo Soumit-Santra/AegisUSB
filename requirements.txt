@@ -13,6 +13,10 @@ yara-python
 # Windows-specific system access
 pywin32; platform_system == "Windows"
 
+# Linux-specific real-time monitoring (Optional)
+pyudev; platform_system == "Linux"
+evdev; platform_system == "Linux"
+
 # Network Intelligence (PCAP, DNS)
 scapy
 

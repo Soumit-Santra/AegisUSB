@@ -117,11 +117,20 @@ class PayloadDetector:
             log.debug("Archive inspection skipped on %s: %s", fpath, e)
         return hits
 
+    @staticmethod
+    def _normalize_mount_root(entry: str) -> str:
+        s = entry.strip()
+        # Windows drive letter like 'E:' or 'E:\'
+        if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+            return s.rstrip("\\/") + "\\"
+        # POSIX mount path like '/media/user/USB'
+        return s
+
     def _scan_storage_payloads(self, device: USBDevice) -> List[Dict]:
         roots: List[str] = []
         if device.drive_letter:
             roots = [
-                dl.strip().rstrip("\\") + "\\"
+                self._normalize_mount_root(dl)
                 for dl in device.drive_letter.split(",")
                 if dl.strip()
             ]

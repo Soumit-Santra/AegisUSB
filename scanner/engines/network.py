@@ -7,6 +7,8 @@ adapters, detecting DNS exfiltration and communication with malicious IPs.
 import ipaddress
 import json
 import logging
+import os
+import platform
 import subprocess
 from typing import List, Dict, Optional, Set
 from ..core.device import USBDevice
@@ -54,7 +56,10 @@ class NetworkIntelEngine:
             device.network_alerts.extend(alerts)
 
     def _find_associated_interface(self, device: USBDevice) -> Optional[str]:
-        """Deep hardware mapping logic using PowerShell CIM integration."""
+        """Resolve OS network interface name for a USB network adapter."""
+        if platform.system() != "Windows":
+            return self._find_associated_interface_linux(device)
+
         try:
             ps = (
                 "Get-CimInstance Win32_NetworkAdapter | "
@@ -73,6 +78,46 @@ class NetworkIntelEngine:
                         return adapter.get("NetConnectionID")
         except Exception as e:
             log.debug("Interface mapping error: %s", e)
+        return None
+
+    def _find_associated_interface_linux(
+        self, device: USBDevice, net_root: str = "/sys/class/net"
+    ) -> Optional[str]:
+        """Match /sys/class/net/<iface> to a USB device via sysfs parent VID:PID or path."""
+        if not os.path.isdir(net_root):
+            return None
+        vid_target = (device.vendor_id or "").lower().zfill(4)
+        pid_target = (device.product_id or "").lower().zfill(4)
+        real_usb_path = os.path.realpath(device.device_path) if device.device_path and os.path.exists(device.device_path) else None
+
+        try:
+            for iface in sorted(os.listdir(net_root)):
+                dev_link = os.path.join(net_root, iface, "device")
+                if not os.path.exists(dev_link):
+                    continue
+                cur = os.path.realpath(dev_link)
+                if real_usb_path and (cur == real_usb_path or cur.startswith(real_usb_path + "/")):
+                    return iface
+                # Walk up to 4 parent directories in sysfs to locate idVendor/idProduct
+                for _ in range(4):
+                    v_file = os.path.join(cur, "idVendor")
+                    p_file = os.path.join(cur, "idProduct")
+                    if os.path.exists(v_file) and os.path.exists(p_file):
+                        try:
+                            with open(v_file, "r", encoding="utf-8", errors="ignore") as vf, \
+                                 open(p_file, "r", encoding="utf-8", errors="ignore") as pf:
+                                v = vf.read().strip().lower().zfill(4)
+                                p = pf.read().strip().lower().zfill(4)
+                            if v == vid_target and p == pid_target:
+                                return iface
+                        except OSError:
+                            pass
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+        except OSError as e:
+            log.debug("Linux interface mapping error: %s", e)
         return None
 
     @staticmethod

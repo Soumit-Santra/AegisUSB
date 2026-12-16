@@ -151,7 +151,10 @@ class MemoryForensicsEngine:
         return findings
 
     def _is_suspicious_path(self, path: str) -> bool:
-        """Checks if a module path is in a high-risk directory like Temp or AppData."""
+        """Checks if a module path is in a high-risk directory (Windows or Linux)."""
         low_path = path.lower().replace("/", "\\")
-        risk_dirs = ["\\temp\\", "\\appdata\\", "\\users\\public\\", "\\downloads\\"]
+        risk_dirs = [
+            "\\temp\\", "\\appdata\\", "\\users\\public\\", "\\downloads\\",
+            "\\tmp\\", "\\dev\\shm\\", "\\var\\tmp\\",
+        ]
         return any(d in low_path for d in risk_dirs)

@@ -99,12 +99,19 @@ class FileForensics:
             n /= 1024
         return f"{n:.1f} PB"
 
+    @staticmethod
+    def _normalize_mount_root(entry: str) -> str:
+        s = entry.strip()
+        if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+            return s.rstrip("\\/") + "\\"
+        return s
+
     def process(self, device: USBDevice) -> None:
         """Perform deep file forensics on the target device."""
         roots: List[str] = []
         if device.drive_letter:
             roots = [
-                dl.strip().rstrip("\\") + "\\"
+                self._normalize_mount_root(dl)
                 for dl in device.drive_letter.split(",")
                 if dl.strip()
             ]

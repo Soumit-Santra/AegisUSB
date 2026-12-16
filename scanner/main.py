@@ -39,7 +39,7 @@ from scanner.core.registry import EngineRegistry
 from scanner.core.risk import RiskEngine
 from scanner.engines.baseline import BehavioralBaseline, WindowsDiscovery, LinuxDiscovery
 from scanner.engines.forensics import FileForensics
-from scanner.engines.hid_monitor import WindowsKeystrokeMonitor
+from scanner.engines.hid_monitor import create_keystroke_monitor
 from scanner.engines.id_lookup import USBIDLookup
 from scanner.engines.memory import MemoryForensicsEngine
 from scanner.engines.network import NetworkIntelEngine
@@ -193,22 +193,37 @@ class ScannerApp:
         log.info("Entering Real-Time Event-Driven Monitoring (Ctrl+C to exit)...")
 
         devices = await self.run_scan()
+        known_hashes = {d.hash for d in devices}
+
+        def _on_keystroke_burst(info):
+            print(
+                f"\n{RED}[!] KEYSTROKE INJECTION BURST DETECTED: "
+                f"{info['keys_per_sec']} keys/s "
+                f"(median {info['median_interval_ms']} ms over {info['keys_sampled']} keys){RESET}"
+            )
+
+        hid_monitor = create_keystroke_monitor(on_burst=_on_keystroke_burst)
+        if hid_monitor.start():
+            log.info("Privacy-Safe HID Keystroke-Burst Detector activated.")
+
+        async def _diff_and_report():
+            nonlocal known_hashes
+            current_devices = await self.run_scan()
+            current_hashes = {d.hash for d in current_devices}
+
+            for d in current_devices:
+                if d.hash not in known_hashes:
+                    print(f"\n{RED}[!] NEW DEVICE DETECTED: {d.friendly_name}{RESET}")
+                    print(Renderer.render_device(d))
+
+            for h in known_hashes - current_hashes:
+                print(f"\n{YELLOW}[-] DEVICE REMOVED: {h[:8]}{RESET}")
+
+            known_hashes = current_hashes
 
         if platform.system() == "Windows":
             loop = asyncio.get_running_loop()
             wmi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wmi-watcher")
-
-            def _on_keystroke_burst(info):
-                print(
-                    f"\n{RED}[!] KEYSTROKE INJECTION BURST DETECTED: "
-                    f"{info['keys_per_sec']} keys/s "
-                    f"(median {info['median_interval_ms']} ms over {info['keys_sampled']} keys){RESET}"
-                )
-
-            hid_monitor = WindowsKeystrokeMonitor(on_burst=_on_keystroke_burst)
-            if hid_monitor.start():
-                log.info("Privacy-Safe HID Keystroke-Burst Detector activated.")
-
             try:
                 import wmi
                 import pythoncom
@@ -224,41 +239,46 @@ class ScannerApp:
                 watcher = await loop.run_in_executor(wmi_executor, _init_watcher)
                 log.info("WMI Kernel-level Event Watcher activated.")
 
-                known_hashes = {d.hash for d in devices}
-
                 while True:
                     try:
                         await loop.run_in_executor(wmi_executor, watcher, 5000)
                         log.info("Hardware Interrupt Detected: WMI Win32_USBControllerDevice event.")
-
-                        current_devices = await self.run_scan()
-                        current_hashes = {d.hash for d in current_devices}
-
-                        new_devices = [d for d in current_devices if d.hash not in known_hashes]
-                        for d in new_devices:
-                            print(f"\n{RED}[!] NEW DEVICE DETECTED: {d.friendly_name}{RESET}")
-                            print(Renderer.render_device(d))
-
-                        removed_hashes = known_hashes - current_hashes
-                        for h in removed_hashes:
-                            print(f"\n{YELLOW}[-] DEVICE REMOVED: {h[:8]}{RESET}")
-
-                        known_hashes = current_hashes
+                        await _diff_and_report()
                     except wmi.x_wmi_timed_out:
                         continue
             except Exception as e:
                 log.error("WMI Event Monitor failed: %s. Falling back to high-freq polling.", e)
                 while True:
                     await asyncio.sleep(2)
-                    await self.run_scan()
+                    await _diff_and_report()
             finally:
                 hid_monitor.stop()
                 wmi_executor.shutdown(wait=False)
         else:
-            log.info("Linux udev monitoring (polling fallback)...")
-            while True:
-                await asyncio.sleep(2)
-                await self.run_scan()
+            # Linux: prefer pyudev event monitor if available, else diff polling
+            try:
+                import pyudev
+                loop = asyncio.get_running_loop()
+                context = pyudev.Context()
+                monitor = pyudev.Monitor.from_netlink(context)
+                monitor.filter_by(subsystem="usb")
+                log.info("Linux udev kernel-level USB monitor activated.")
+                try:
+                    while True:
+                        dev = await loop.run_in_executor(None, monitor.poll, 5)
+                        if dev is not None:
+                            log.info("Hardware Event Detected: udev USB %s", dev.action)
+                            await _diff_and_report()
+                finally:
+                    hid_monitor.stop()
+            except ImportError:
+                log.info("Linux USB monitoring active (2s diff polling; install pyudev for netlink events)...")
+                try:
+                    while True:
+                        await asyncio.sleep(2)
+                        await _diff_and_report()
+                finally:
+                    hid_monitor.stop()
 
 
 def main():
