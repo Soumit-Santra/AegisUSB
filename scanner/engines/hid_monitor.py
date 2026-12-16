@@ -1,0 +1,140 @@
+"""
+AegisUSB Engines: Privacy-Safe HID Keystroke-Burst Detector.
+
+Detects automated BadUSB / Rubber Ducky keystroke injection bursts in monitor
+mode purely from inter-keystroke timing intervals. Never reads, stores, or logs
+any key codes, characters, or typed content.
+"""
+import ctypes
+import logging
+import platform
+import statistics
+import threading
+import time
+from collections import deque
+from typing import Callable, Deque, Dict, Optional
+
+log = logging.getLogger("scanner")
+
+
+class KeystrokeBurstDetector:
+    """
+    Timing-only detector for synthetic HID keystroke injection.
+
+    Flags sustained bursts whose median inter-key interval falls below a
+    configurable threshold (default <= 25 ms over 25 keystrokes, i.e. >= 40 keys/s).
+    """
+
+    def __init__(
+        self,
+        window_size: int = 25,
+        max_median_interval_s: float = 0.025,
+        cooldown_s: float = 5.0,
+    ):
+        self.window_size = window_size
+        self.max_median_interval_s = max_median_interval_s
+        self.cooldown_s = cooldown_s
+        self._timestamps: Deque[float] = deque(maxlen=window_size)
+        self._last_alert_ts: float = -cooldown_s
+
+    def record_timestamp(self, ts: Optional[float] = None) -> Optional[Dict[str, float]]:
+        """Record a single keydown timestamp and return alert info if a burst is detected."""
+        now = time.perf_counter() if ts is None else ts
+        if self._timestamps and (now - self._timestamps[-1]) > 1.0:
+            self._timestamps.clear()
+        self._timestamps.append(now)
+        if len(self._timestamps) < self.window_size:
+            return None
+
+        intervals = [
+            self._timestamps[i] - self._timestamps[i - 1]
+            for i in range(1, len(self._timestamps))
+        ]
+        median_interval = statistics.median(intervals)
+        if median_interval <= self.max_median_interval_s and (now - self._last_alert_ts) >= self.cooldown_s:
+            self._last_alert_ts = now
+            self._timestamps.clear()
+            return {
+                "keys_sampled": self.window_size,
+                "median_interval_ms": round(median_interval * 1000.0, 2),
+                "keys_per_sec": round(1.0 / max(median_interval, 1e-4), 1),
+            }
+        return None
+
+
+class WindowsKeystrokeMonitor:
+    """Background Win32 low-level keyboard timing monitor (no key logging)."""
+
+    _WH_KEYBOARD_LL = 13
+    _WM_KEYDOWN = 0x0100
+    _WM_SYSKEYDOWN = 0x0104
+    _WM_QUIT = 0x0012
+
+    def __init__(
+        self,
+        on_burst: Callable[[Dict[str, float]], None],
+        detector: Optional[KeystrokeBurstDetector] = None,
+    ):
+        self.on_burst = on_burst
+        self.detector = detector or KeystrokeBurstDetector()
+        self._thread: Optional[threading.Thread] = None
+        self._thread_id: Optional[int] = None
+        self._stop_event = threading.Event()
+
+    def start(self) -> bool:
+        if platform.system() != "Windows":
+            return False
+        if self._thread and self._thread.is_alive():
+            return True
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_hook, daemon=True, name="hid-burst-monitor")
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread_id and platform.system() == "Windows":
+            try:
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, self._WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+    def _run_hook(self) -> None:
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            self._thread_id = kernel32.GetCurrentThreadId()
+
+            HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+            def _low_level_proc(n_code: int, w_param: int, l_param: int):
+                if n_code >= 0 and w_param in (self._WM_KEYDOWN, self._WM_SYSKEYDOWN):
+                    # Strictly record timestamp only; never inspect l_param / key codes.
+                    hit = self.detector.record_timestamp(time.perf_counter())
+                    if hit:
+                        try:
+                            self.on_burst(hit)
+                        except Exception:
+                            pass
+                return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+            hook_cb = HOOKPROC(_low_level_proc)
+            hook_id = user32.SetWindowsHookExW(self._WH_KEYBOARD_LL, hook_cb, None, 0)
+            if not hook_id:
+                log.debug("HID burst monitor: SetWindowsHookExW unavailable.")
+                return
+
+            msg = wintypes.MSG()
+            try:
+                while not self._stop_event.is_set():
+                    ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                    if ret <= 0:
+                        break
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            finally:
+                user32.UnhookWindowsHookEx(hook_id)
+        except Exception as e:
+            log.debug("HID burst monitor exited: %s", e)

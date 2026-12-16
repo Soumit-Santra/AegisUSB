@@ -49,102 +49,87 @@ This tool is designed to help security professionals, incident responders, and s
 
 ### 🖥️ Device Discovery & Identification
 
-- **Windows Registry Scanning** — USBSTOR, USB, and HID branches for historic + live enumeration
-- **HID Device Scanning** — Dedicated `_scan_hid()` pass with `ClassGUID`-to-class-name mapping (Keyboard, Mice, Network Adapter, HID Device, USB Hub)
-- **WMI / PowerShell Integration** — Real-time live device detection via `Win32_DiskDrive` CIM query
+- **Windows Registry Scanning** — USBSTOR, USB, and HID branches for historic + live enumeration, with `LastWrite` FILETIME timestamp recovery
+- **Service-Aware Device Classification** — Distinguishes `HID Device`, `USB Hub`, `USB Composite`, `Mass Storage`, and programmable `Microcontroller` VIDs (`239a`, `2e8a`, `2341`, `1b4f`, `16c0`, `303a`, `1a86`, `04d9`, `10c4`, `0403`, `03eb`)
+- **Compound BadUSB Correlation** — Links `HID` and `Mass Storage` interfaces sharing the same hardware `ContainerID`
+- **WMI / PowerShell Integration** — Live disk detection via `Win32_DiskDrive` → `Win32_DiskPartition` → `Win32_LogicalDisk` (resolving multi-partition drive letters and `Bootable` partition flags)
 - **Linux sysfs Scanning** — Full `/sys/bus/usb` device tree traversal via `LinuxDiscovery`
-- **Official USB ID Database** — Resolves VID/PID via [usb.ids](http://www.linux-usb.org/usb.ids) with offline fallback and 30+ common vendor hardcodes
-- **USB Enrichment Pass** — `_enrich_usb_info()` back-fills missing VID/PID/vendor data by cross-referencing USBSTOR serials against the USB registry branch
-- **Mount-Point Resolution** — `_add_mount_info()` maps drive letters from `SYSTEM\MountedDevices` by matching serial substrings in binary values
-- **Multi-source Deduplication** — `_merge_devices()` performs serial-keyed merging, always preferring non-`0000` IDs and descriptive names over Unknown placeholders
+- **Official USB ID Database** — Resolves VID/PID via [usb.ids](http://www.linux-usb.org/usb.ids) with offline fallback, INF resource stripping, and 30+ common vendor hardcodes
+- **USB Enrichment & Recent LNK Attribution** — `_enrich_usb_info()` back-fills VID/PID/vendor data via `ParentIdPrefix`, `_add_mount_info()` maps `MountedDevices`, and `_scan_recent_lnk_artifacts()` correlates Windows `Recent\*.lnk` files referencing USB drive letters
+- **Multi-source Deduplication** — `_merge_devices()` normalizes PnP instance IDs without truncating port paths and merges registry + WMI metadata
 
 ### 🧠 Behavioral Baseline Engine
 
-- **New Hardware Detection** — Flags devices whose serial has never been seen on this machine
+- **New Hardware Detection** — Case-insensitive serial matching flags devices never seen on this machine
 - **New Vendor Detection** — Secondary alert when an entirely new brand appears alongside a new serial
-- **Off-Hours Analysis** — Detects connections outside working hours (06:00–22:00)
-- **Machine-Scoped Persistence** — JSON baseline is keyed by `platform.node()` so multi-machine baselines co-exist in the same file
-- **Known-Users Tracking** — `_known_users` set persisted and available for future correlation rules
+- **Off-Hours Analysis** — Detects connections outside working hours (06:00–22:00 local time)
+- **Multi-Host Persistence** — JSON baseline (`~/.scanner_baseline.json`) merges cleanly per `platform.node()` without overwriting other hosts
+- **Known-Users Tracking** — `_known_users` set persisted and available for correlation rules
 - **System Whitelist** — Suppresses alerts for Microsoft, Intel, Realtek, Standard USB Host Controllers, and similar system noise
 
 ### 🦠 Payload Detection
 
-- **Magic Byte Analysis** — PE/ELF headers, ZIP/JAR archives, shell shebangs, AutoRun markers, PowerShell/CMD references
-- **Suspicious Extensions** — `.exe`, `.dll`, `.ps1`, `.bat`, `.vbs`, `.lnk`, and 10+ additional types
-- **AutoRun Detection** — Identifies `autorun.inf` infection markers
-- **String Pattern Matching** — `IEX`, `DownloadString`, `mimikatz`, `netcat`, `WScript.Shell`, `CreateObject`, `EncodedCommand`, and more
-- **Serial/IoT Port Inspection** — Hidden serial interface and Arduino/ESP32 detection via `pyserial`
-- **Storage-Only Gate** — Non-storage devices (HID, Bluetooth, Network) are skipped to prevent false-positive noise
+- **Magic Byte & Bilingual String Analysis** — PE/ELF headers, ZIP/JAR archives, shell shebangs, AutoRun markers, and suspicious strings (`IEX`, `DownloadString`, `EncodedCommand`, `mimikatz`, `WScript.Shell`, `netcat`, `mshta`, `certutil`) matched in both **ASCII** and **UTF-16LE**
+- **Weaponized `.lnk` & Archive Inspection** — Inspects `.lnk` shortcut target commands and `.zip`/`.jar` archive entries without extracting files to disk
+- **Suspicious Extensions & AutoRun** — `.exe`, `.dll`, `.ps1`, `.bat`, `.vbs`, `.lnk`, `autorun.inf`, and 10+ additional types across all resolved drive letters
+- **Serial/IoT Port Inspection** — Hidden serial interface detection via `pyserial` for storage, microcontroller, and composite devices
 
 ### 🔬 File Forensics
 
 - **SHA-256 Evidence Hashing** — Cryptographic integrity for every scanned file; files over 512 MB use a 4 MB partial hash to prevent DoS
-- **Shannon Entropy Calculation** — Detects encrypted or packed payloads (threshold: entropy > 7.5)
-- **Double-Extension Detection** — Catches filenames like `document.exe.pdf` hiding a dangerous middle extension
-- **Hidden File Detection** — Flags files prefixed with `.` (Unix-style hidden files)
+- **Shannon Entropy & Obfuscation** — Detects encrypted/packed payloads (entropy > 7.5) and ASCII/UTF-16LE obfuscation markers
+- **Double-Extension & Hidden Files** — Catches disguised names like `document.exe.pdf`, `.`-prefixed files, and Windows hidden file attributes
+- **NTFS `Zone.Identifier` ADS** — Reads Mark-of-the-Web Alternate Data Streams on Windows when present
 - **YARA Rule Scanning** — Custom signature-based malware detection; gracefully disabled if rules fail to load
 - **VirusTotal Hash Lookup** — Optional cloud reputation check on every file's SHA-256 via the intel service
 - **Automatic Quarantine** — Suspicious files copied to `quarantine/YYYYMMDD/<sha256>` with `.meta.json` sidecar records
 - **Path Traversal Protection** — `os.path.commonpath()` guard blocks directory escape attacks before every file inspection
 - **Concurrent Scanning** — `ThreadPoolExecutor` with 4 workers and a 30-second timeout for high-throughput device scanning
-- **Result Prioritization** — Results sorted with suspicious files first, then by descending size
 
-### ⚙️ Live Process Correlation
+### ⚙️ Live Process Correlation & Keystroke-Burst Monitor
 
-- **60-Second Correlation Window** — Catches processes spawned right after USB insertion
-- **High-Risk Process List** — `powershell`, `cmd`, `wscript`, `mshta`, `certutil`, `netcat`, `python`, `curl`, `wget`, and more
-- **Drive Letter Correlation** — Confirms if a suspicious process has files open on the USB mount point
-- **Full Cmdline Capture** — Records up to 200 characters of process arguments for evidence
+- **60-Second Correlation Window** — Catches processes spawned right after USB insertion (with boot-time noise suppression within 90s of OS boot unless tied directly to USB files)
+- **High-Risk Process & USB Executable Tracking** — `powershell`, `cmd`, `wscript`, `mshta`, `certutil`, `netcat`, `python`, `curl`, `wget`, and executables launched directly from or opening files on USB drive letters
+- **Privacy-Safe HID Keystroke-Burst Detector** — In `--monitor` mode on Windows, tracks **only** inter-keystroke timing intervals (never key codes or typed text) to alert on synthetic BadUSB injection bursts (median interval `≤ 25 ms` / `≥ 40 keys/s`)
 
 ### 🧬 Memory Forensics
 
-- **Reflective Injection Detection** — Identifies executable memory regions with no backing file on disk (orphaned RX/RWX segments)
+- **Reflective Injection Detection** — Uses `VirtualQueryEx` on Windows (`MEM_PRIVATE` + executable protection) and `psutil.memory_maps()` to detect unbacked executable memory regions
 - **Sensitive Module Load Detection** — Flags executable code loaded from high-risk paths: `\Temp\`, `\AppData\`, `\Users\Public\`, `\Downloads\`
-- **Process-Correlated Scanning** — Only activates for PIDs already flagged by the Process Correlator, eliminating noise
-- **Cross-Platform psutil Integration** — Uses `proc.memory_maps(grouped=False)` for per-region permission inspection
+- **Staged Pipeline Execution** — Runs strictly after `ProcessCorrelator` in Stage 2 of `ScanPipeline`
 
 ### 📡 Network Intelligence
 
 - **VID:PID to Interface Mapping** — Uses PowerShell `Win32_NetworkAdapter` CIM query to match hardware to OS interface names
-- **Real-time Packet Capture** — Scapy-based 15-second PCAP on the matched interface (optional dependency)
-- **Malicious IP Detection** — AbuseIPDB reputation check on every source IP seen in captured traffic
-- **DNS Tunnel Detection** — Heuristic flagging of queries with subdomains over 50 characters or high-entropy labels
-- **Device-Class Gate** — Only activates for `Network Adapter` class devices
+- **Bounded Packet Capture** — Scapy-based bounded PCAP on the matched interface (optional dependency)
+- **Malicious IP & DNS Tunnel Detection** — Cached AbuseIPDB reputation checks on public source/destination IPs and high-length subdomain heuristics
 
 ### 🛡️ Threat Rule Engine
 
-- **13 Built-in MITRE ATT&CK Rules** — Covering exfiltration, BadUSB/Rubber Ducky, bootkits, HID compound devices, unknown vendors, microcontrollers, and C2 adapters
+- **13 Built-in MITRE ATT&CK Rules** — Covering exfiltration, BadUSB/Rubber Ducky/Pico/Teensy/Arduino, compound `ContainerID` HID+Storage devices, bootkits, unknown vendors, microcontrollers, and C2 adapters
 - **Custom JSON Rules** — Load your own rules from any directory with `--rules`
 - **Rich Condition Operators** — `equals`, `contains`, `exists`, `not_exists`, `matches` (regex), `length_gt`, `is_true`, `is_false`, `gt`, `gte`, `lt`, `lte`
-- **Nested Field Paths** — Conditions can address nested dict fields like `properties.users` or `properties.exfiltration_alerts`
-- **Severity Levels** — Critical / High / Medium / Low / Info
-- **Rule Override / Promotion** — Rule engine can promote heuristic risk scores upward; heuristic can never override a higher rule match
+- **Nested Field Paths** — Conditions can address nested dict fields like `properties.users` or `properties.badusb_alert`
+- **Rule Override / Promotion** — Evaluates after all analysis engines and promotes heuristic risk upward when higher-severity rules fire
 
 ### 📊 Risk Scoring
 
-- **Two-Stage Scoring** — Weighted heuristic factors (bootable +15, new hardware +20, suspicious files +40, memory anomaly +60, etc.) followed by rule engine override
-- **Risk Levels** — Low / Medium / High / Critical with explicit score thresholds (20 / 40 / 70)
-- **Factor Stacking** — Multiple signals combine: hardware + behavioral + payload + process + network + memory + exfiltration
-- **Contradiction-Free Logic** — Rule severity is compared against heuristic level via a strict ordinal map; the worse value always wins
+- **Two-Stage Scoring** — Weighted heuristic factors (bootable `+15`, new hardware `+20`, suspicious files `+40`, compound BadUSB `+50`, network `+50`, memory `+60`, etc.) followed by rule engine override
+- **Risk Levels** — Low / Medium / High / Critical with explicit score thresholds (`20` / `40` / `70`)
 
 ### 🗄️ Evidence Database
 
-- **SQLite Case Management** — Persistent evidence database (`.usb_forensic_case.db`)
-- **Atomic Transactions** — All writes wrapped in explicit `BEGIN TRANSACTION` / `COMMIT` blocks
-- **SHA-256 Indexed Artifacts** — `forensic_artifacts` table is indexed on `sha256` for sub-second lookups
-- **Upsert Logic** — Re-scanning the same device updates `last_seen` with `ON CONFLICT DO UPDATE`, never duplicates
-- **Selective Storage** — Only `suspicious=True` artifacts are archived; clean files are not stored
+- **SQLite Case Management** — Persistent evidence database (`.aegisusb_case.db`) with clean connection closing and UTC timestamps
+- **Deduplicated SHA-256 Artifacts** — `forensic_artifacts` table indexed on `sha256` with unique `(device_serial, path, sha256)` constraint
+- **Upsert Logic** — Re-scanning the same device updates `last_seen` and `risk_score` without duplicating rows
 
 ### 📋 Reporting & Output
 
-- **Professional Terminal UI** — 256-colour device cards with risk badges, confidence bars, timeline sections, alert categories, rule matches with MITRE tags, and file forensics summaries
-- **HTML Forensic Dashboard** — Styled report with per-device risk colour coding and file forensics tables
-- **PDF Forensic Report** — ReportLab-powered professional report with custom styles and risk-colour badges
-- **JSON Export** — Machine-readable output with full dataclass serialisation, suitable for SIEM ingestion
-- **Plain Text Evidence Log** — Human-readable report for documentation and chain-of-custody records
-- **SIEM Integration Stub** — `send_to_siem()` hook for Syslog/UDP/HTTP forwarding
-- **SQLite Snapshot** — Full evidence database recorded per session via the Export Wizard
-- **Real-time Monitoring Mode** — WMI `Win32_USBControllerDevice` kernel-level event watcher on Windows with polling fallback on Linux
+- **Professional Terminal UI** — Uniform-width 256-colour device cards with risk badges, local-time timeline, alerts, recent USB `.lnk` access, rule matches with MITRE tags, and file forensics summaries
+- **HTML & PDF Forensic Reports** — XSS/XML-escaped styled HTML dashboard and ReportLab PDF report
+- **JSON & Plain Text Logs** — Machine-readable dataclass JSON and plain-text logs
+- **SIEM Webhook Integration** — `send_to_siem()` supports HTTP forwarding when `SIEM_WEBHOOK_URL` is configured
+- **Real-time Monitoring Mode** — WMI `Win32_USBControllerDevice` event watcher + privacy-safe keystroke-burst detector on Windows (polling fallback on Linux)
 
 ### 🔗 External Intelligence
 
@@ -214,8 +199,9 @@ pip install -r requirements.txt
 > **Windows Users:** AegisUSB includes **Automatic UAC Elevation**. If run from a standard terminal, it will attempt to relaunch itself as Administrator. However, for the best experience, manually launch your terminal as Administrator.
 
 ```bash
-# Windows
+# Windows (from project root or inside scanner/)
 python -m scanner.main
+python scanner/main.py
 
 # Linux / macOS
 sudo python -m scanner.main
@@ -301,20 +287,21 @@ scanner/
 │   └── case_manager.py    # SQLite evidence and case database
 ├── engines/
 │   ├── baseline.py        # Behavioral anomaly detection + Windows/Linux discovery
-│   ├── forensics.py       # File-level forensics, entropy, YARA, quarantine
-│   ├── payload.py         # Malware/payload signature and magic-byte detection
-│   ├── process.py         # Live process correlation engine
-│   ├── memory.py          # In-memory reflective injection & RWX detection
+│   ├── forensics.py       # File-level forensics, entropy, YARA, ADS, quarantine
+│   ├── hid_monitor.py     # Privacy-safe HID keystroke-burst timing detector
+│   ├── payload.py         # Malware/payload, UTF-16LE, LNK, and ZIP inspection
+│   ├── process.py         # Live process correlation engine (with boot-noise filter)
+│   ├── memory.py          # In-memory reflective injection (VirtualQueryEx / psutil)
 │   ├── network.py         # USB network adapter packet capture & DNS analysis
 │   └── id_lookup.py       # USB vendor/product ID resolution (usb.ids + hardcodes)
 ├── rules/
 │   └── engine.py          # Threat rule engine (13 built-ins + custom JSON rules)
 ├── ui/
-│   ├── renderer.py        # Terminal card UI + HTML report generator
-│   └── reports.py         # PDF generation (ReportLab) + SIEM integration stub
+│   ├── renderer.py        # Terminal card UI + XSS-safe HTML report generator
+│   └── reports.py         # PDF generation (ReportLab) + SIEM webhook forwarding
 ├── tests/
 │   ├── test_risk.py       # Unit tests for RiskEngine
-│   └── test_suite.py      # Full test suite (Risk, Pipeline, CaseManager, Baseline, Payload)
+│   └── test_suite.py      # Full test suite (Risk, Pipeline, CaseManager, Forensics, BadUSB, UI)
 └── main.py                # Entry point, CLI, privilege escalation, ScannerApp orchestrator
 ```
 
@@ -347,9 +334,9 @@ After every scan, an interactive export wizard offers:
 |------|----------|------------|
 | Mass File Exfiltration | 🔴 Critical | T1052.001 |
 | Exfiltration with Known User | 🔴 Critical | T1052.001, attribution |
-| High-Confidence BadUSB / AegisUSB Alert | 🔴 Critical | T1200, initial-access |
+| High-Confidence BadUSB / Rubber Ducky | 🔴 Critical | badusb, T1200, initial-access |
+| HID + Storage Compound Device | 🔴 Critical | badusb, defense-evasion, T1052.001 |
 | Suspicious Write Activity | 🟠 High | T1052.001 |
-| HID + Storage Compound Device | 🟠 High | badusb, T1052.001 |
 | Suspicious HID Host Controller | 🟠 High | badusb, T1200 |
 | Bootable USB Detected | 🟠 High | T1542.001, persistence |
 | Microcontroller / Attack Platform | 🟠 High | T1200, covert-hardware |
@@ -395,11 +382,12 @@ python -m unittest scanner.tests.test_risk
 
 **Test coverage includes:**
 
-- **RiskEngine** — heuristic scoring, rule override, multi-signal stacking, anomaly and payload alert escalation
-- **Async Pipeline** — engine dispatch across multiple devices, crash isolation, empty device list handling
-- **CaseManager** — SQLite table creation, device insert, upsert-on-conflict, artifact indexing, clean-file exclusion
-- **BehavioralBaseline** — new hardware alerts, off-hours detection, system whitelist suppression, persistence round-trips
-- **PayloadDetector** — non-storage device skipping, AutoRun detection, suspicious extension detection, PE magic byte detection
+- **RiskEngine** — heuristic scoring, rule override, multi-signal stacking, BadUSB, anomaly, and payload alert escalation
+- **Async Pipeline** — staged engine dispatch across multiple devices, crash isolation, empty device list handling
+- **CaseManager** — SQLite table creation, device insert, upsert-on-conflict, artifact deduplication, clean-file exclusion
+- **BehavioralBaseline & Discovery** — case-insensitive serial tracking, multi-host persistence, PnP instance ID preservation, WMI drive/bootable parsing, `ContainerID` compound BadUSB correlation, Recent `.lnk` attribution
+- **PayloadDetector & FileForensics** — non-storage device skipping, AutoRun, UTF-16LE strings, `.lnk` targets, `.zip` members, Shannon entropy, double extensions, magic byte detection
+- **HID Burst Detector, Rules, & Renderer** — synthetic keystroke-burst timing detection, BadUSB/Microcontroller rules, HTML escaping, uniform card widths
 
 ---
 

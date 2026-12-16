@@ -4,57 +4,61 @@ AegisUSB: High-Performance Event-Driven Forensic Scanner.
 This module serves as the primary entry point for the AegisUSB forensic suite,
 orchestrating device discovery, risk assessment, and real-time monitoring.
 """
-"""
-AegisUSB Core: Scan Orchestration Pipeline.
-
-Implements a high-performance, asynchronous execution engine that runs multiple
-forensic scanning engines in parallel across detected hardware.
-"""
-import asyncio
-from dotenv import load_dotenv
-import os
-import sys
 import argparse
-import platform
-"""
-AegisUSB Core: External Intelligence Integration.
-
-Interfaces with global threat intelligence providers (AbuseIPDB, VirusTotal)
-to enrich forensic data with real-time reputation and malware analysis.
-"""
-import logging
-import time
-import json
-import threading
-import subprocess
+import asyncio
 import ctypes
+import dataclasses
+import json
+import logging
+import os
+import platform
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List
 
-from .core.device import USBDevice
-from .core.risk import RiskEngine
-from .core.fingerprint import FingerprintService
-from .engines.baseline import BehavioralBaseline, WindowsDiscovery, LinuxDiscovery
-from .engines.forensics import FileForensics
-from .engines.payload import PayloadDetector
-from .engines.process import ProcessCorrelator
-from .engines.network import NetworkIntelEngine
-from .engines.memory import MemoryForensicsEngine
-from .rules.engine import ThreatRuleEngine
-from .engines.id_lookup import USBIDLookup
-from .ui.renderer import Renderer
-from .ui.reports import ReportGenerator
-from .core.intel import ExternalIntelService
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*args, **kwargs):
+        return False
+
+# Allow running directly as `python main.py` as well as `python -m scanner.main`
+if __package__ in (None, ""):
+    _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
+
+from scanner.core.case_manager import CaseManager
+from scanner.core.device import USBDevice
+from scanner.core.fingerprint import FingerprintService
+from scanner.core.intel import ExternalIntelService
+from scanner.core.pipeline import ScanPipeline
+from scanner.core.registry import EngineRegistry
+from scanner.core.risk import RiskEngine
+from scanner.engines.baseline import BehavioralBaseline, WindowsDiscovery, LinuxDiscovery
+from scanner.engines.forensics import FileForensics
+from scanner.engines.hid_monitor import WindowsKeystrokeMonitor
+from scanner.engines.id_lookup import USBIDLookup
+from scanner.engines.memory import MemoryForensicsEngine
+from scanner.engines.network import NetworkIntelEngine
+from scanner.engines.payload import PayloadDetector
+from scanner.engines.process import ProcessCorrelator
+from scanner.rules.engine import ThreatRuleEngine
+from scanner.ui.renderer import Renderer
+from scanner.ui.reports import ReportGenerator
 
 # Terminal colors for basic UI
 RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA, RESET = "\033[91m", "\033[92m", "\033[93m", "\033[94m", "\033[96m", "\033[95m", "\033[0m"
 
 log = logging.getLogger("scanner")
 
+
 def setup_logging(verbose: bool = False):
     """
     Initialize a structured logging system for forensic observability.
-    
+
     Args:
         verbose: If True, sets logging level to DEBUG for deep inspection.
     """
@@ -62,12 +66,14 @@ def setup_logging(verbose: bool = False):
     logging.basicConfig(
         level=level,
         format="%(levelname)s  %(message)s",
-        handlers=[logging.StreamHandler(sys.stderr)]
+        handlers=[logging.StreamHandler(sys.stderr)],
+        force=True,
     )
     return logging.getLogger("scanner")
 
+
 def check_privileges():
-    """ Ensure Administrative context with persistent error visibility."""
+    """Ensure Administrative context with persistent error visibility."""
     if platform.system() != "Windows":
         if os.getuid() != 0:
             print(f"{RED}ACCESS DENIED: Root required for forensic operations.{RESET}")
@@ -83,14 +89,10 @@ def check_privileges():
         print(f"{YELLOW}AegisUSB: Relaunching in Administrator Mode...{RESET}")
         try:
             project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            args_str     = " ".join(sys.argv[1:])
-            
-            # Execute directly via cmd /c to avoid writing a .bat file
-            # This uses the current python interpreter to run the module elevated
-            cmd = f'/c set "PYTHONPATH={project_root}" && python -m scanner.main {args_str}'
-            
+            cmd_args = subprocess.list2cmdline(["-m", "scanner.main", *sys.argv[1:]])
+
             h_inst = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", "cmd.exe", cmd, project_root, 1
+                None, "runas", sys.executable, cmd_args, project_root, 1
             )
             if h_inst <= 32:
                 raise RuntimeError(f"UAC Elevation blocked or failed (Code {h_inst})")
@@ -98,17 +100,14 @@ def check_privileges():
         except Exception as e:
             log.critical("Elevation Capture Failure: %s", e)
             print(f"{RED}AUTO-ELEVATION FAILED: {e}{RESET}")
-            print(f"Please manually right-click 'cmd.exe' and 'Run as Administrator'.")
+            print("Please manually right-click 'cmd.exe' and 'Run as Administrator'.")
             sys.exit(1)
 
-from .core.registry import EngineRegistry
-from .core.case_manager import CaseManager
-from .core.pipeline import ScanPipeline
 
 class ScannerApp:
     """
     Orchestrator for the AegisUSB forensic workstation.
-    
+
     Manages the lifecycle of scanning engines, external intelligence integrations,
     and the asynchronous execution pipeline for device forensic analysis.
     """
@@ -117,28 +116,28 @@ class ScannerApp:
         self.threat_engine = ThreatRuleEngine()
         if args.rules:
             self.threat_engine.load_rules_dir(args.rules)
-        
+
         self.intel = ExternalIntelService(
-            abuse_key=os.getenv("ABUSEIPDB_KEY"), 
+            abuse_key=os.getenv("ABUSEIPDB_KEY"),
             vt_key=os.getenv("VIRUSTOTAL_KEY")
         )
-        
-        #  Dependency Injection: Register Engines 
+
+        # Dependency Injection: Register Engines
         EngineRegistry.register("baseline", BehavioralBaseline())
         EngineRegistry.register("forensics", FileForensics(
-            yara_rules_path=args.yara if hasattr(args, 'yara') else None,
+            yara_rules_path=args.yara if hasattr(args, "yara") else None,
             intel_service=self.intel
         ))
         EngineRegistry.register("payload", PayloadDetector())
         EngineRegistry.register("process", ProcessCorrelator())
         EngineRegistry.register("network", NetworkIntelEngine(intel_service=self.intel))
         EngineRegistry.register("memory", MemoryForensicsEngine())
-        EngineRegistry.register("rules",   self.threat_engine)
-        
+        EngineRegistry.register("rules", self.threat_engine)
+
         self.id_lookup = USBIDLookup()
         self.case_manager = CaseManager()
         self.discovery = WindowsDiscovery() if platform.system() == "Windows" else LinuxDiscovery()
-        
+
         self.pipeline = ScanPipeline(EngineRegistry.get_all())
 
     async def run_scan(self) -> List[USBDevice]:
@@ -147,32 +146,36 @@ class ScannerApp:
         try:
             devices = self.discovery.scan()
             for d in devices:
-                # 1. Identity & Centralized ID Lookup
                 try:
-                    v_name, p_name = self.id_lookup.lookup(d.vendor_id, d.product_id, fallback_vendor=d.vendor_name)
-                    if v_name: d.vendor_name = v_name
-                    if p_name: d.product_description = p_name
-                    
-                    # Reconstruction: High-accuracy title logic
+                    v_name, p_name = self.id_lookup.lookup(
+                        d.vendor_id, d.product_id, fallback_vendor=d.vendor_name
+                    )
+                    if v_name:
+                        d.vendor_name = v_name
+                    if p_name:
+                        d.product_description = p_name
+
                     if not d.friendly_name or "Unknown" in d.friendly_name or "USB Composite" in d.friendly_name:
-                        v_clean, p_clean = d.vendor_name or "", d.product_description or "USB Device"
+                        v_clean = d.vendor_name or ""
+                        p_clean = d.product_description or "USB Device"
                         d.friendly_name = f"{v_clean} {p_clean}".strip()
-                    
+
                     d.hash = FingerprintService.calculate_hash(d)
+                    d.device_fingerprint = FingerprintService.calculate_fingerprint(d)
                 except Exception as e:
                     log.error("Device identification error on %s: %s", d.serial_number, e)
-            
-            # 2. Async Execution Pipeline
+
             await self.pipeline.execute(devices)
-            
-            # 3. Post-Analysis: Permanent Indexing
+
             for d in devices:
                 try:
                     d.risk_level = RiskEngine.assess_risk(d)
-                    EngineRegistry.get("baseline").update(d)
+                    baseline = EngineRegistry.get("baseline")
+                    if baseline:
+                        baseline.update(d)
                 except Exception as e:
                     log.error("Post-analysis failed for %s: %s", d.serial_number, e)
-            
+
             self._notify_external_systems(devices)
             return devices
         except Exception as e:
@@ -186,86 +189,97 @@ class ScannerApp:
             log.debug("Evidence Hub: %d high-risk device(s) indexed.", len(high_risk))
 
     async def monitor_mode(self):
-        """Elite Event-Driven Monitoring for real-time hardware state changes."""
+        """Event-Driven Monitoring for real-time hardware state changes."""
         log.info("Entering Real-Time Event-Driven Monitoring (Ctrl+C to exit)...")
-        
-        # 1. Establishment of current baseline
+
         devices = await self.run_scan()
-        
+
         if platform.system() == "Windows":
+            loop = asyncio.get_running_loop()
+            wmi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wmi-watcher")
+
+            def _on_keystroke_burst(info):
+                print(
+                    f"\n{RED}[!] KEYSTROKE INJECTION BURST DETECTED: "
+                    f"{info['keys_per_sec']} keys/s "
+                    f"(median {info['median_interval_ms']} ms over {info['keys_sampled']} keys){RESET}"
+                )
+
+            hid_monitor = WindowsKeystrokeMonitor(on_burst=_on_keystroke_burst)
+            if hid_monitor.start():
+                log.info("Privacy-Safe HID Keystroke-Burst Detector activated.")
+
             try:
                 import wmi
                 import pythoncom
-                
-                # We need to initialize COM for the watcher thread
-                pythoncom.CoInitialize()
-                c = wmi.WMI()
-                
-                # Watch for Win32_USBControllerDevice Creation events
-                # This is a high-accuracy kernel-level trigger
-                watcher = c.watch_for(notification_type="Creation", 
-                                     wmi_class="Win32_USBControllerDevice")
-                
+
+                def _init_watcher():
+                    pythoncom.CoInitialize()
+                    c = wmi.WMI()
+                    return c.watch_for(
+                        notification_type="Creation",
+                        wmi_class="Win32_USBControllerDevice",
+                    )
+
+                watcher = await loop.run_in_executor(wmi_executor, _init_watcher)
                 log.info("WMI Kernel-level Event Watcher activated.")
-                
+
                 known_hashes = {d.hash for d in devices}
-                
+
                 while True:
                     try:
-                        # Blocking call until event occurs
-                        event = watcher(timeout_ms=5000)
+                        await loop.run_in_executor(wmi_executor, watcher, 5000)
                         log.info("Hardware Interrupt Detected: WMI Win32_USBControllerDevice event.")
-                        
-                        # Rerun scan to capture the full state
+
                         current_devices = await self.run_scan()
                         current_hashes = {d.hash for d in current_devices}
-                        
+
                         new_devices = [d for d in current_devices if d.hash not in known_hashes]
                         for d in new_devices:
                             print(f"\n{RED}[!] NEW DEVICE DETECTED: {d.friendly_name}{RESET}")
                             print(Renderer.render_device(d))
-                            
+
                         removed_hashes = known_hashes - current_hashes
                         for h in removed_hashes:
-                             print(f"\n{YELLOW}[-] DEVICE REMOVED: {h[:8]}{RESET}")
-                        
+                            print(f"\n{YELLOW}[-] DEVICE REMOVED: {h[:8]}{RESET}")
+
                         known_hashes = current_hashes
                     except wmi.x_wmi_timed_out:
-                        continue 
+                        continue
             except Exception as e:
                 log.error("WMI Event Monitor failed: %s. Falling back to high-freq polling.", e)
-                # Fallback to current polling if WMI fails
                 while True:
                     await asyncio.sleep(2)
                     await self.run_scan()
+            finally:
+                hid_monitor.stop()
+                wmi_executor.shutdown(wait=False)
         else:
-            # Linux udev placeholder
-            log.info("Linux udev monitoring (stub)...")
+            log.info("Linux udev monitoring (polling fallback)...")
             while True:
                 await asyncio.sleep(2)
                 await self.run_scan()
 
+
 def main():
     """
     CLI entry point for AegisUSB.
-    
+
     Parses arguments, enforces administrative security boundaries, and
     executes the requested operational mode (Scan, Monitor, or Export).
     """
     parser = argparse.ArgumentParser(description="AegisUSB: Professional USB Forensic Scanner")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
-    parser.add_argument("-j", "--json",    action="store_true", help="Output raw JSON data")
+    parser.add_argument("-j", "--json", action="store_true", help="Output raw JSON data")
     parser.add_argument("-m", "--monitor", action="store_true", help="Real-time hardware monitoring mode")
-    parser.add_argument("-r", "--rules",   help="Path to custom threat rules directory")
-    parser.add_argument("-y", "--yara",    help="Path to YARA rules file")
-    
-    # Security Boundary 
-    check_privileges() 
-    
+    parser.add_argument("-r", "--rules", help="Path to custom threat rules directory")
+    parser.add_argument("-y", "--yara", help="Path to YARA rules file")
+
     args = parser.parse_args()
-    
-    if args.verbose:
-        logging.getLogger().setLevel(logging.DEBUG)
+    setup_logging(verbose=args.verbose)
+
+    # Security Boundary
+    check_privileges()
 
     # Load environment variables from .env file
     load_dotenv()
@@ -275,12 +289,12 @@ def main():
     if args.monitor:
         asyncio.run(app.monitor_mode())
     elif args.json:
-        # Silent JSON mode (standard for piping)
-        import dataclasses
         try:
             def serialize(obj):
-                if isinstance(obj, datetime): return obj.isoformat()
-                if dataclasses.is_dataclass(obj): return dataclasses.asdict(obj)
+                if isinstance(obj, datetime):
+                    return obj.isoformat()
+                if dataclasses.is_dataclass(obj):
+                    return dataclasses.asdict(obj)
                 return str(obj)
             devices = asyncio.run(app.run_scan())
             print(json.dumps(devices, default=serialize, indent=2))
@@ -288,7 +302,6 @@ def main():
             print(json.dumps({"status": "error", "message": str(e)}))
             sys.exit(1)
     else:
-        # Professional UI Mode
         try:
             devices = asyncio.run(app.run_scan())
             if not devices:
@@ -297,62 +310,71 @@ def main():
 
             for i, d in enumerate(devices, 1):
                 print(Renderer.render_device(d, display_number=i))
-            
-            # Interactive Export Wizard Loop
+
             while True:
                 print(f"\n{CYAN}--- Export Wizard ---{RESET}")
-                print(f"1. Save Text Evidence Log (.txt)")
-                print(f"2. Save HTML Forensic Dashboard (.html)")
-                print(f"3. Save Raw JSON Data Hub (.json)")
-                print(f"4. Save Elite PDF Forensic Report (.pdf)")
-                print(f"5. Push Metadata to SIEM Integration")
-                print(f"6. Save Results to Forensic Database (.db)")
-                print(f"7. Exit Wizard")
-                
-                choice = input(f"Select (1-7): ").strip()
-                if choice == "7" or not choice: break
+                print("1. Save Text Evidence Log (.txt)")
+                print("2. Save HTML Forensic Dashboard (.html)")
+                print("3. Save Raw JSON Data Hub (.json)")
+                print("4. Save Elite PDF Forensic Report (.pdf)")
+                print("5. Push Metadata to SIEM Integration")
+                print("6. Save Results to Forensic Database (.db)")
+                print("7. Exit Wizard")
+
+                choice = input("Select (1-7): ").strip()
+                if choice == "7" or not choice:
+                    break
 
                 save_path = ""
                 if choice in ["1", "2", "3", "4"]:
-                    save_path = input(f"Enter save path/filename (e.g., report): ").strip()
-                    if not save_path: continue
+                    save_path = input("Enter save path/filename (e.g., report): ").strip()
+                    if not save_path:
+                        continue
                     parent_dir = os.path.dirname(save_path)
-                    if parent_dir: os.makedirs(parent_dir, exist_ok=True)
+                    if parent_dir:
+                        os.makedirs(parent_dir, exist_ok=True)
 
                 try:
-                    import dataclasses
-                    import shutil
-
                     if choice == "1":
-                        if not save_path.endswith(".txt"): save_path += ".txt"
-                        content = "\n\n".join([Renderer.render_device(d, i+1) for i, d in enumerate(devices)])
-                        with open(save_path, "w", encoding="utf-8") as f: f.write(content)
+                        if not save_path.endswith(".txt"):
+                            save_path += ".txt"
+                        content = "\n\n".join([Renderer.render_device(d, i + 1) for i, d in enumerate(devices)])
+                        with open(save_path, "w", encoding="utf-8") as f:
+                            f.write(content)
                         print(f"{GREEN}Text Log saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "2":
-                        if not save_path.endswith(".html"): save_path += ".html"
+                        if not save_path.endswith(".html"):
+                            save_path += ".html"
                         content = Renderer.render_html(devices)
-                        with open(save_path, "w", encoding="utf-8") as f: f.write(content)
+                        with open(save_path, "w", encoding="utf-8") as f:
+                            f.write(content)
                         print(f"{GREEN}HTML Dashboard saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "3":
-                        if not save_path.endswith(".json"): save_path += ".json"
+                        if not save_path.endswith(".json"):
+                            save_path += ".json"
                         def serialize(obj):
-                            if isinstance(obj, datetime): return obj.isoformat()
-                            if dataclasses.is_dataclass(obj): return dataclasses.asdict(obj)
+                            if isinstance(obj, datetime):
+                                return obj.isoformat()
+                            if dataclasses.is_dataclass(obj):
+                                return dataclasses.asdict(obj)
                             return str(obj)
                         content = json.dumps([dataclasses.asdict(d) for d in devices], default=serialize, indent=2)
-                        with open(save_path, "w", encoding="utf-8") as f: f.write(content)
+                        with open(save_path, "w", encoding="utf-8") as f:
+                            f.write(content)
                         print(f"{GREEN}JSON Data Hub saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "4":
-                        if not save_path.endswith(".pdf"): save_path += ".pdf"
+                        if not save_path.endswith(".pdf"):
+                            save_path += ".pdf"
                         if ReportGenerator.generate_pdf(devices, save_path):
                             print(f"{GREEN}Elite PDF Report saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "5":
-                        for d in devices: ReportGenerator.send_to_siem(d)
-                        print(f"{GREEN}Metadata successfully pushed to SIEM endpoints.{RESET}")
+                        for d in devices:
+                            ReportGenerator.send_to_siem(d)
+                        print(f"{GREEN}Metadata processed for SIEM integration.{RESET}")
 
                     elif choice == "6":
                         app.case_manager.record_scan(devices)
@@ -364,6 +386,7 @@ def main():
         except Exception as e:
             log.error("Fatal scan error: %s", e)
             print(f"{RED}Scan failed. Run with --verbose for more details.{RESET}")
+
 
 if __name__ == "__main__":
     main()

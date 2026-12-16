@@ -4,6 +4,7 @@ Covers: RiskEngine, Pipeline, CaseManager, BaselineEngine, PayloadDetector, Rule
 Run with: python -m scanner.tests.test_suite
 """
 import asyncio
+from contextlib import closing
 import os
 import sys
 import sqlite3
@@ -19,8 +20,13 @@ from scanner.core.device import USBDevice
 from scanner.core.risk import RiskEngine
 from scanner.core.pipeline import ScanPipeline
 from scanner.core.case_manager import CaseManager
-from scanner.engines.baseline import BehavioralBaseline
+from scanner.engines.baseline import BehavioralBaseline, WindowsDiscovery
+from scanner.engines.forensics import FileForensics
+from scanner.engines.hid_monitor import KeystrokeBurstDetector
+from scanner.engines.id_lookup import USBIDLookup
 from scanner.engines.payload import PayloadDetector
+from scanner.rules.engine import ThreatRuleEngine
+from scanner.ui.renderer import Renderer
 
 
 def _make_device(**kwargs) -> USBDevice:
@@ -138,7 +144,7 @@ class TestCaseManager(unittest.TestCase):
         os.unlink(self.tmp.name)
 
     def test_tables_created_on_init(self):
-        with sqlite3.connect(self.tmp.name) as conn:
+        with closing(sqlite3.connect(self.tmp.name)) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn("devices", tables)
         self.assertIn("forensic_artifacts", tables)
@@ -146,7 +152,7 @@ class TestCaseManager(unittest.TestCase):
     def test_record_scan_inserts_device(self):
         d = _make_device(serial_number="DB-TEST-001")
         self.cm.record_scan([d])
-        with sqlite3.connect(self.tmp.name) as conn:
+        with closing(sqlite3.connect(self.tmp.name)) as conn:
             row = conn.execute("SELECT serial FROM devices WHERE serial=?", ("DB-TEST-001",)).fetchone()
         self.assertIsNotNone(row)
 
@@ -155,7 +161,7 @@ class TestCaseManager(unittest.TestCase):
         d = _make_device(serial_number="DB-UPSERT-001")
         self.cm.record_scan([d])
         self.cm.record_scan([d])
-        with sqlite3.connect(self.tmp.name) as conn:
+        with closing(sqlite3.connect(self.tmp.name)) as conn:
             count = conn.execute("SELECT COUNT(*) FROM devices WHERE serial=?", ("DB-UPSERT-001",)).fetchone()[0]
         self.assertEqual(count, 1)
 
@@ -164,7 +170,7 @@ class TestCaseManager(unittest.TestCase):
         d.file_forensics = [{"filename": "evil.exe", "path": "/usb/evil.exe",
                              "sha256": "abc123", "suspicious": True}]
         self.cm.record_scan([d])
-        with sqlite3.connect(self.tmp.name) as conn:
+        with closing(sqlite3.connect(self.tmp.name)) as conn:
             row = conn.execute("SELECT filename FROM forensic_artifacts WHERE device_serial=?",
                                ("ARTIFACT-TEST",)).fetchone()
         self.assertIsNotNone(row)
@@ -175,7 +181,7 @@ class TestCaseManager(unittest.TestCase):
         d.file_forensics = [{"filename": "readme.txt", "path": "/usb/readme.txt",
                              "sha256": "def456", "suspicious": False}]
         self.cm.record_scan([d])
-        with sqlite3.connect(self.tmp.name) as conn:
+        with closing(sqlite3.connect(self.tmp.name)) as conn:
             count = conn.execute("SELECT COUNT(*) FROM forensic_artifacts WHERE device_serial=?",
                                  ("CLEAN-DEVICE",)).fetchone()[0]
         self.assertEqual(count, 0)
@@ -290,6 +296,191 @@ class TestPayloadDetector(unittest.TestCase):
             self.pd.process(d)
             hits = [a for a in d.payload_alerts if "PE executable" in str(a)]
             self.assertTrue(len(hits) > 0)
+
+
+# 6. FILE FORENSICS TESTS
+
+class TestFileForensics(unittest.TestCase):
+
+    def test_file_forensics_populates_device_and_calculates_metrics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample = os.path.join(tmpdir, "invoice.exe.pdf")
+            with open(sample, "wb") as f:
+                f.write(b"MZ" + os.urandom(2048))
+
+            d = _make_device(device_class="Mass Storage", drive_letter=tmpdir)
+            ff = FileForensics()
+            # Run without polluting repo cwd with quarantine folder
+            with patch.object(ff, "_quarantine_artifact") as mock_q:
+                ff.process(d)
+                self.assertEqual(len(d.file_forensics), 1)
+                rec = d.file_forensics[0]
+                self.assertTrue(rec["suspicious"])
+                self.assertTrue(rec["double_extension"])
+                self.assertGreater(rec["entropy"], 0.0)
+                self.assertIn("PE executable", rec["magic_hits"])
+                mock_q.assert_called_once()
+
+
+# 7. THREAT RULE ENGINE & DISCOVERY & RENDERER TESTS
+
+class TestThreatRulesAndHelpers(unittest.TestCase):
+
+    def test_rule_engine_fires_badusb_and_high_risk(self):
+        engine = ThreatRuleEngine()
+        d = _make_device(vendor_id="239a", device_type="Microcontroller")
+        d.payload_alerts = [{"name": "payload.exe", "reason": ["PE executable"]}]
+        engine.process(d)
+        names = {m.rule_name for m in d.rule_matches}
+        self.assertIn("High-Confidence BadUSB / Rubber Ducky", names)
+        self.assertIn("Microcontroller / Attack Platform", names)
+        self.assertIn("High Risk Device", names)
+
+    def test_clean_serial_preserves_windows_instance_ids(self):
+        self.assertEqual(WindowsDiscovery._clean_serial("4C5300012345&0"), "4C5300012345")
+        self.assertEqual(WindowsDiscovery._clean_serial("7&1a2b3c4d&0&0000"), "7&1a2b3c4d&0")
+
+    def test_baseline_serial_case_insensitive_and_multi_host(self):
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write('{"OTHER-HOST": {"vendors": ["acme"], "serials": ["XYZ"], "users": []}}')
+            old = BehavioralBaseline._JSON_FILE
+            BehavioralBaseline._JSON_FILE = tmp_path
+            try:
+                bl = BehavioralBaseline()
+                d = _make_device(serial_number="abc-123", vendor_name="TestCorp",
+                                 last_connect=datetime(2024, 6, 15, 10, 0))
+                bl.update(d)
+                d.anomaly_alerts = []
+                bl.process(d)
+                self.assertEqual([a for a in d.anomaly_alerts if "NEW_HARDWARE" in a], [])
+                with open(tmp_path, encoding="utf-8") as f:
+                    import json
+                    saved = json.load(f)
+                self.assertIn("OTHER-HOST", saved)
+            finally:
+                BehavioralBaseline._JSON_FILE = old
+        finally:
+            os.unlink(tmp_path)
+
+    def test_renderer_html_escapes_untrusted_input(self):
+        d = _make_device(friendly_name="<script>alert(1)</script>")
+        d.anomaly_alerts = ["<img src=x onerror=alert(1)>"]
+        out = Renderer.render_html([d], case_id="<bad>")
+        self.assertNotIn("<script>alert(1)</script>", out)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", out)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", out)
+
+    def test_id_lookup_preserves_vendor_names_with_commas(self):
+        lookup = USBIDLookup.__new__(USBIDLookup)
+        self.assertEqual(
+            lookup._normalize("Western Digital Technologies, Inc."),
+            "Western Digital Technologies, Inc.",
+        )
+        self.assertEqual(
+            lookup._normalize("@oem12.inf,%mfg%;SanDisk Corp."),
+            "SanDisk Corp.",
+        )
+
+    def test_renderer_card_lines_have_uniform_width(self):
+        import re
+        d = _make_device(
+            friendly_name="WD Elements 2621",
+            vendor_name="Western Digital Technologies, Inc.",
+            first_connect=datetime(2026, 12, 10, 8, 55, 35),
+            last_connect=datetime(2026, 12, 10, 8, 55, 35),
+        )
+        d.anomaly_alerts = ["NEW_HARDWARE: test alert"]
+        card = Renderer.render_device(d, display_number=1)
+        widths = {len(re.sub(r"\033\[[^m]*m", "", line)) for line in card.splitlines()}
+        self.assertEqual(widths, {74})
+
+
+# 8. UPGRADED PENDRIVE & BADUSB DETECTION TESTS
+
+class TestUpgradedDetectors(unittest.TestCase):
+
+    def test_payload_detects_utf16_lnk_and_zip_entries(self):
+        import zipfile
+        pd = PayloadDetector()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Weaponized .lnk with LNK magic header + UTF-16LE powershell payload
+            lnk_path = os.path.join(tmpdir, "Documents.lnk")
+            with open(lnk_path, "wb") as f:
+                f.write(b"\x4c\x00\x00\x00" + b"\x00" * 16 + "powershell.exe -EncodedCommand AAAA".encode("utf-16le"))
+
+            # Malicious .zip containing .ps1
+            zip_path = os.path.join(tmpdir, "backup.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("run.ps1", "IEX (New-Object Net.WebClient)")
+
+            d = _make_device(device_class="Mass Storage", drive_letter=tmpdir)
+            pd.process(d)
+            joined = str(d.payload_alerts).lower()
+            self.assertIn("lnk target indicator: powershell", joined)
+            self.assertIn("archive contains .ps1", joined)
+
+    def test_wmi_disk_record_parsing_sets_drive_and_bootable(self):
+        wd = WindowsDiscovery()
+        devs = wd._parse_wmi_disk_records([{
+            "Model": "SanDisk Extreme",
+            "SerialNumber": "4C5300012345",
+            "Size": 64000000000,
+            "PNPDeviceID": "USBSTOR\\DISK&VEN_SANDISK&PROD_EXTREME\\4C5300012345&0",
+            "Bootable": True,
+            "DriveLetters": ["E:", "F:"],
+        }])
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0].drive_letter, "E:, F:")
+        self.assertTrue(devs[0].is_bootable)
+
+    def test_container_id_correlates_compound_badusb_and_fires_rule(self):
+        wd = WindowsDiscovery()
+        cid = "{11111111-2222-3333-4444-555555555555}"
+        hid = _make_device(
+            vendor_id="2e8a", product_id="0005", serial_number="PICO-HID",
+            device_class="Keyboard", device_type="HID",
+            properties={"container_id": cid},
+        )
+        stor = _make_device(
+            vendor_id="2e8a", product_id="0005", serial_number="PICO-DISK",
+            device_class="Mass Storage", device_type="Storage", drive_letter="E:",
+            properties={"container_id": cid},
+        )
+        wd._correlate_compound_badusb([hid, stor])
+        self.assertIn("badusb_alert", hid.properties)
+        self.assertEqual(hid.drive_letter, "E:")
+
+        engine = ThreatRuleEngine()
+        engine.process(hid)
+        rule_names = {m.rule_name for m in hid.rule_matches}
+        self.assertIn("High-Confidence BadUSB / Rubber Ducky", rule_names)
+        self.assertIn("HID + Storage Compound Device", rule_names)
+        self.assertEqual(RiskEngine.assess_risk(hid), "Critical")
+
+    def test_recent_lnk_correlation_records_usb_files(self):
+        wd = WindowsDiscovery()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "secret.pdf.lnk"), "wb") as f:
+                f.write(b"\x4c\x00\x00\x00" + "E:\\Confidential\\secret.pdf\x00".encode("utf-16le"))
+            d = _make_device(device_class="Mass Storage", drive_letter="E:")
+            wd._scan_recent_lnk_artifacts([d], recent_dir=tmpdir)
+            self.assertTrue(any("E:\\Confidential\\secret.pdf" in x for x in d.properties.get("recent_files", [])))
+
+    def test_keystroke_burst_detector_distinguishes_human_vs_ducky(self):
+        det = KeystrokeBurstDetector(window_size=25, max_median_interval_s=0.025, cooldown_s=5.0)
+        # Human typing (~150ms/key): should not alert
+        for i in range(25):
+            self.assertIsNone(det.record_timestamp(10.0 + i * 0.150))
+
+        # Synthetic BadUSB burst (~5ms/key): should alert at key 25
+        alert = None
+        for i in range(25):
+            alert = det.record_timestamp(20.0 + i * 0.005)
+        self.assertIsNotNone(alert)
+        self.assertGreater(alert["keys_per_sec"], 100.0)
 
 
 if __name__ == "__main__":

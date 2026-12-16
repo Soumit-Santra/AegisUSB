@@ -22,6 +22,9 @@ reportlab
 # External Intel (IP Reputation)
 requests
 
+# Serial / IoT Port Inspection
+pyserial
+
 # Performance (Optional)
 
 # Faster asyncio event loop (Linux/macOS only)

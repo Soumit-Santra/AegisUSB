@@ -40,25 +40,30 @@ _BUILTIN_RULES: List[Dict[str, Any]] = [
     #  BadUSB / HID injection 
     {
         "rule_name":   "High-Confidence BadUSB / Rubber Ducky",
-        "description": "Known BadUSB hardware signature detected (HID Injection Tool).",
+        "description": "Known BadUSB or programmable HID injection hardware signature detected.",
         "severity":    "Critical",
         "tags":        ["badusb", "T1200", "initial-access"],
         "match":       "any",
         "conditions": [
-            {"field": "vendor_id", "op": "equals", "value": "1a86"}, # Rubber Ducky clones
+            {"field": "vendor_id", "op": "equals", "value": "1a86"}, # Rubber Ducky / CH340 clones
             {"field": "vendor_id", "op": "equals", "value": "04d9"}, # Holtek (BadUSB source)
             {"field": "vendor_id", "op": "equals", "value": "239a"}, # Adafruit (Attack tool platform)
+            {"field": "vendor_id", "op": "equals", "value": "2e8a"}, # Raspberry Pi Pico (RP2040 BadUSB)
+            {"field": "vendor_id", "op": "equals", "value": "16c0"}, # Teensy / VOTI
+            {"field": "vendor_id", "op": "equals", "value": "2341"}, # Arduino
+            {"field": "vendor_id", "op": "equals", "value": "1b4f"}, # SparkFun
+            {"field": "vendor_id", "op": "equals", "value": "303a"}, # Espressif
         ],
     },
     {
         "rule_name":   "HID + Storage Compound Device",
-        "description": "Device presents as both HID and mass-storage — possible BadUSB exfiltration tool.",
-        "severity":    "High",
+        "description": "Device presents as both HID and mass-storage — possible BadUSB exfiltration or payload tool.",
+        "severity":    "Critical",
         "tags":        ["badusb", "defense-evasion", "T1052.001"],
-        "match":       "all",
+        "match":       "any",
         "conditions": [
-            {"field": "device_class",   "op": "equals",   "value": "Mice"},
-            {"field": "drive_letter",   "op": "exists"},
+            {"field": "properties.badusb_alert", "op": "exists"},
+            {"field": "properties.compound_classes", "op": "exists"},
         ],
     },
     {
@@ -299,7 +304,12 @@ class ThreatRuleEngine:
         return loaded
 
     def process(self, device: USBDevice) -> None:
-        """ Run all forensic threat rules against target device."""
+        """Run all forensic threat rules against target device."""
+        # Populate preliminary heuristic risk_level if unset so risk-based rules can evaluate
+        if device.risk_level is None:
+            from ..core.risk import RiskEngine
+            device.risk_level = RiskEngine.assess_risk(device)
+
         matches: List[RuleMatch] = []
         with self._lock:
             rules_snapshot = list(self._rules)

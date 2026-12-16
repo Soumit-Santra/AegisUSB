@@ -5,9 +5,12 @@ Interfaces with global threat intelligence providers (AbuseIPDB, VirusTotal)
 to enrich forensic data with real-time reputation and malware analysis.
 """
 import logging
-import hashlib
-import requests
 from typing import Optional, Dict
+
+try:
+    import requests
+except ImportError:
+    requests = None
 
 log = logging.getLogger("scanner")
 
@@ -29,7 +32,7 @@ class ExternalIntelService:
 
     def check_ip(self, ip: str) -> Optional[Dict]:
         """Check IP reputation via AbuseIPDB."""
-        if not self.abuse_key: return None
+        if not self.abuse_key or requests is None: return None
         try:
             headers = {'Accept': 'application/json', 'Key': self.abuse_key}
             params = {'ipAddress': ip, 'maxAgeInDays': '90'}
@@ -48,7 +51,7 @@ class ExternalIntelService:
 
     def check_hash(self, sha256: str) -> Optional[Dict]:
         """Check file hash via VirusTotal."""
-        if not self.vt_key: return None
+        if not self.vt_key or requests is None: return None
         try:
             headers = {"x-apikey": self.vt_key}
             response = requests.get(f"{self.VT_URL}{sha256}", headers=headers, timeout=5)

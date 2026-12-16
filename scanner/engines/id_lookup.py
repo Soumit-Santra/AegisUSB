@@ -123,8 +123,11 @@ class USBIDLookup:
 
     def _normalize(self, s: str) -> str:
         if not s: return ""
-        # 1. Strip Windows resource pointers
-        s = s.split(";")[-1].split(",")[-1].strip()
+        # 1. Strip Windows INF resource pointers (e.g. '@oem12.inf,%mfg%;Western Digital')
+        if ";" in s:
+            s = s.split(";")[-1].strip()
+        if s.startswith("@") and "," in s:
+            s = s.split(",")[-1].strip()
         # 2. Clean generic descriptors
         s = re.sub(r"\s+USB\s+(Device|Storage|Flash|Disk|Hub|Composite).*$", "", s, flags=re.I)
         s = re.sub(r"^Generic\s+", "", s, flags=re.I)

@@ -4,104 +4,142 @@ AegisUSB Engines: Network Intelligence.
 Provides real-time packet analysis and reputation checking for USB network 
 adapters, detecting DNS exfiltration and communication with malicious IPs.
 """
-import logging
-import threading
-import subprocess
+import ipaddress
 import json
-import re
-from typing import List, Dict, Optional
+import logging
+import subprocess
+from typing import List, Dict, Optional, Set
 from ..core.device import USBDevice
 
 log = logging.getLogger("scanner")
 
+
 class NetworkIntelEngine:
     """
     Forensic Network Analysis Engine.
-    
+
     Identifies USB network hardware, binds to associated OS interfaces, and
-    performs background traffic analysis to detect suspicious indicators.
+    performs bounded traffic analysis to detect suspicious indicators.
     """
 
-    def __init__(self, intel_service=None):
+    def __init__(self, intel_service=None, capture_timeout: int = 5):
         self._intel = intel_service
+        self._capture_timeout = capture_timeout
+        self._ip_cache: Dict[str, Optional[Dict]] = {}
         self._scapy_available = False
         try:
-            from scapy.all import sniff, IP, DNS, DNSQR
+            from scapy.all import sniff, IP, DNS, DNSQR  # noqa: F401
             self._scapy_available = True
         except ImportError:
             log.warning("Scapy not found. Packet analysis will be limited.")
 
     def process(self, device: USBDevice) -> None:
-        """
-        Identify and bind to USB Network Adapter interfaces.
-        """
-        if device.device_class != "Network Adapter":
+        """Identify and capture bounded traffic on USB Network Adapter interfaces."""
+        if device.device_class != "Network Adapter" and device.device_type != "Network Adapter":
             return
 
-        # 1. Real Hardware Mapping: VID:PID -> Interface Name
         iface = self._find_associated_interface(device)
         if not iface:
-            log.debug(f"Network Intel: Could not map hardware {device.vendor_id}:{device.product_id} to an active OS interface.")
+            log.debug(
+                "Network Intel: Could not map hardware %s:%s to an active OS interface.",
+                device.vendor_id,
+                device.product_id,
+            )
             return
 
-        log.info(f"Network Intel: Binding forensic trace to {iface}...")
-        
-        # 2. Start specialized packet capture
-        alert_queue = []
-        thread = threading.Thread(target=self._active_capture, args=(iface, alert_queue), daemon=True)
-        thread.start()
-        
-        if not hasattr(device, "network_alerts"):
-            device.network_alerts = []
+        log.info("Network Intel: Capturing forensic trace on %s (%ss)...", iface, self._capture_timeout)
+        alerts: List[Dict] = []
+        self._active_capture(iface, alerts)
+        if alerts:
+            device.network_alerts.extend(alerts)
 
     def _find_associated_interface(self, device: USBDevice) -> Optional[str]:
         """Deep hardware mapping logic using PowerShell CIM integration."""
         try:
-            # Query Win32_NetworkAdapter to match PNPDeviceID with USB VID/PID
-            ps = 'Get-CimInstance Win32_NetworkAdapter | Select-Object Name,PNPDeviceID,NetConnectionID | ConvertTo-Json'
+            ps = (
+                "Get-CimInstance Win32_NetworkAdapter | "
+                "Select-Object Name,PNPDeviceID,NetConnectionID | ConvertTo-Json"
+            )
             res = subprocess.run(["powershell", "-Command", ps], capture_output=True, text=True, timeout=5)
             if res.returncode == 0 and res.stdout:
                 adapters = json.loads(res.stdout)
-                if not isinstance(adapters, list): adapters = [adapters]
-                
+                if not isinstance(adapters, list):
+                    adapters = [adapters]
+
                 target_pnp = f"VID_{device.vendor_id}&PID_{device.product_id}".upper()
                 for adapter in adapters:
                     pnp = (adapter.get("PNPDeviceID") or "").upper()
                     if target_pnp in pnp:
-                        # NetConnectionID is the friendly name like "Ethernet 2"
                         return adapter.get("NetConnectionID")
         except Exception as e:
-            log.debug(f"Interface mapping error: {e}")
+            log.debug("Interface mapping error: %s", e)
         return None
 
-    def _active_capture(self, iface: str, alerts: List[Dict]):
-        """Background thread for packet sniffing."""
-        if not self._scapy_available: return
+    @staticmethod
+    def _is_public_ip(ip_str: str) -> bool:
+        try:
+            return ipaddress.ip_address(ip_str).is_global
+        except ValueError:
+            return False
+
+    def _check_ip_cached(self, ip_str: str) -> Optional[Dict]:
+        if not self._intel or not self._is_public_ip(ip_str):
+            return None
+        if ip_str not in self._ip_cache:
+            self._ip_cache[ip_str] = self._intel.check_ip(ip_str)
+        return self._ip_cache[ip_str]
+
+    def _active_capture(self, iface: str, alerts: List[Dict]) -> None:
+        """Bounded packet capture and inspection."""
+        if not self._scapy_available:
+            return
         from scapy.all import sniff, IP, DNS, DNSQR
-        
+
+        seen_ips: Set[str] = set()
+        seen_queries: Set[str] = set()
+
         def _packet_callback(pkt):
             try:
                 if pkt.haslayer(IP):
-                    ip = pkt.getlayer(IP).src
-                    if self._intel:
-                        rep = self._intel.check_ip(ip)
-                        if rep: alerts.append({"type": "MALICIOUS_IP", "ip": ip, "details": rep})
+                    layer = pkt.getlayer(IP)
+                    for ip_addr in (layer.src, layer.dst):
+                        if ip_addr and ip_addr not in seen_ips:
+                            seen_ips.add(ip_addr)
+                            rep = self._check_ip_cached(ip_addr)
+                            if rep:
+                                alerts.append({
+                                    "type": "MALICIOUS_IP",
+                                    "ip": ip_addr,
+                                    "details": rep,
+                                    "message": (
+                                        f"Malicious IP {ip_addr} flagged by "
+                                        f"{rep.get('source', 'Intel')} (score {rep.get('score', '?')})"
+                                    ),
+                                })
 
-                if pkt.haslayer(DNS) and pkt.getlayer(DNS).qr == 0:
-                    query = pkt.getlayer(DNSQR).qname.decode()
-                    if len(query) > 120 or self._is_pseudo_dns(query):
-                        alerts.append({"type": "SUSPICIOUS_DNS", "query": query})
-            except: pass
-        
+                if pkt.haslayer(DNS) and pkt.getlayer(DNS).qr == 0 and pkt.haslayer(DNSQR):
+                    raw_q = pkt.getlayer(DNSQR).qname
+                    query = raw_q.decode(errors="replace") if isinstance(raw_q, bytes) else str(raw_q)
+                    query = query.rstrip(".")
+                    if query and query not in seen_queries and (len(query) > 120 or self._is_pseudo_dns(query)):
+                        seen_queries.add(query)
+                        alerts.append({
+                            "type": "SUSPICIOUS_DNS",
+                            "query": query,
+                            "message": f"Suspicious high-length DNS query: {query[:80]}",
+                        })
+            except Exception as e:
+                log.debug("Packet callback error: %s", e)
+
         try:
-            sniff(iface=iface, prn=_packet_callback, store=0, timeout=15)
-        except:
-            pass
+            sniff(iface=iface, prn=_packet_callback, store=0, timeout=self._capture_timeout)
+        except Exception as e:
+            log.debug("Packet sniff failed on %s: %s", iface, e)
 
     def _is_pseudo_dns(self, query: str) -> bool:
         """Heuristic for detecting DNS Exfiltration/Tunneling patterns."""
-        # Check for high random content (entropy) in subdomains
-        parts = query.split('.')
-        for part in parts[:-2]: # Ignore top-level domains
-            if len(part) > 50: return True
+        parts = query.split(".")
+        for part in parts[:-2]:
+            if len(part) > 50:
+                return True
         return False

@@ -100,29 +100,39 @@ class FileForensics:
         return f"{n:.1f} PB"
 
     def process(self, device: USBDevice) -> None:
-        """ Perform deep file forensics on the target device."""
-        root = None
+        """Perform deep file forensics on the target device."""
+        roots: List[str] = []
         if device.drive_letter:
-            root = device.drive_letter.split(",")[0].strip().rstrip("\\") + "\\"
-        elif device.device_path and not device.device_path.startswith("/dev"):
-            root = device.device_path
-        
-        if not root or not os.path.exists(root): 
+            roots = [
+                dl.strip().rstrip("\\") + "\\"
+                for dl in device.drive_letter.split(",")
+                if dl.strip()
+            ]
+        elif device.device_path and not device.device_path.startswith(("/dev", "/sys")):
+            roots = [device.device_path]
+
+        roots = [os.path.abspath(r) for r in roots if os.path.exists(r)]
+        if not roots:
             return
 
-        abs_root = os.path.abspath(root)
-        all_files: List[str] = []
+        all_files: List[Tuple[str, str]] = []
         try:
-            for dirpath, _, files in os.walk(abs_root):
-                for fname in files:
-                    all_files.append(os.path.join(dirpath, fname))
-                    if len(all_files) >= self.MAX_FILES_SCANNED: break
-                if len(all_files) >= self.MAX_FILES_SCANNED: break
+            for abs_root in roots:
+                for dirpath, _, files in os.walk(abs_root):
+                    for fname in files:
+                        all_files.append((abs_root, os.path.join(dirpath, fname)))
+                        if len(all_files) >= self.MAX_FILES_SCANNED:
+                            break
+                    if len(all_files) >= self.MAX_FILES_SCANNED:
+                        break
+                if len(all_files) >= self.MAX_FILES_SCANNED:
+                    break
         except Exception as e:
-            log.error("Forensic Walk Failure on %s: %s", abs_root, e)
+            log.error("Forensic Walk Failure on %s: %s", roots, e)
             return
 
-        def _inspect(fpath: str) -> Optional[Dict]:
+        def _inspect(item: Tuple[str, str]) -> Optional[Dict]:
+            abs_root, fpath = item
             try:
                 abs_fpath = os.path.abspath(fpath)
                 if os.path.commonpath([abs_root, abs_fpath]) != abs_root:
@@ -133,50 +143,92 @@ class FileForensics:
                 return None
 
             fname = os.path.basename(fpath)
-            ext   = os.path.splitext(fname)[1].lower()
+            ext = os.path.splitext(fname)[1].lower()
             try:
                 stat = os.stat(fpath)
-                if stat.st_size > 10 * 1024**9: return None
-                
+                if stat.st_size > 10 * 1024**3:
+                    return None
+
                 mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
                 sha256, partial = self._hash_file(fpath)
                 yara_hits = self._yara_scan(fpath)
-                
+                entropy = self._calculate_entropy(fpath)
+                double_ext = self._is_double_extension(fname)
+                is_hidden = fname.startswith(".") or bool(getattr(stat, "st_file_attributes", 0) & 0x2)
+
                 intel_report = None
                 if self._intel and sha256:
                     intel_report = self._intel.check_hash(sha256)
 
-                suspicious = (ext in self.SUSPICIOUS_EXTENSIONS or 
-                             fname.lower() in self.AUTORUN_NAMES or 
-                             bool(yara_hits) or 
-                             entropy > 7.5 or 
-                             double_ext or 
-                             is_hidden or
-                             bool(intel_report))
-
                 magic_hits: List[str] = []
                 try:
-                    with open(fpath, "rb") as mfh: raw_hdr = mfh.read(512)
+                    with open(fpath, "rb") as mfh:
+                        raw_hdr = mfh.read(2048)
                     hdr_lo = raw_hdr.lower()
-                    for magic, label in [(b"MZ", "PE executable"), (b"\x7fELF", "ELF binary"), (b"PK\x03\x04", "ZIP/Office archive"), (b"UPX!", "UPX Packed Binary")]:
-                        if magic in raw_hdr: magic_hits.append(label)
-                    for magic, label in [(b"[autorun]", "AutoRun"), (b"powershell", "PowerShell"), (b"iex(", "IEX"), 
-                                         (b"downloadstring", "DownloadString"), (b"base64", "Base64 Decoder"),
-                                         (b"char(", "Char Obfuscation"), (b"eval(", "Eval Context")]:
-                        if magic in hdr_lo: magic_hits.append(f"Obfuscation: {label.split(':')[0]}")
-                except Exception as e: 
+                    wide_lo = raw_hdr.decode("utf-16le", errors="ignore").lower()
+                    for magic, label in [
+                        (b"MZ", "PE executable"),
+                        (b"\x7fELF", "ELF binary"),
+                        (b"PK\x03\x04", "ZIP/Office archive"),
+                        (b"UPX!", "UPX Packed Binary"),
+                    ]:
+                        if magic in raw_hdr:
+                            magic_hits.append(label)
+                    for magic, label in [
+                        (b"[autorun]", "AutoRun"),
+                        (b"powershell", "PowerShell"),
+                        (b"iex(", "IEX"),
+                        (b"downloadstring", "DownloadString"),
+                        (b"encodedcommand", "EncodedCommand"),
+                        (b"base64", "Base64 Decoder"),
+                        (b"char(", "Char Obfuscation"),
+                        (b"eval(", "Eval Context"),
+                    ]:
+                        m_txt = magic.decode("latin-1")
+                        if magic in hdr_lo or m_txt in wide_lo:
+                            magic_hits.append(f"Obfuscation: {label}")
+                except Exception as e:
                     log.debug("Header read error on %s: %s", fpath, e)
-                
-                suspicious = suspicious or bool(magic_hits)
+
+                # Inspect NTFS Zone.Identifier ADS if present on Windows
+                zone_info = None
+                if os.name == "nt":
+                    try:
+                        with open(f"{fpath}:Zone.Identifier", "r", encoding="utf-8", errors="ignore") as zf:
+                            zone_info = zf.read(512).strip()
+                    except OSError:
+                        pass
+
+                suspicious = (
+                    ext in self.SUSPICIOUS_EXTENSIONS
+                    or fname.lower() in self.AUTORUN_NAMES
+                    or bool(yara_hits)
+                    or entropy > 7.5
+                    or double_ext
+                    or is_hidden
+                    or bool(intel_report)
+                    or bool(magic_hits)
+                )
+
                 return {
-                    "filename": fname, "path": fpath, "extension": ext,
-                    "size_bytes": stat.st_size, "size_human": self._fmt_size(stat.st_size),
-                    "sha256": sha256, "sha256_partial": partial, "mtime": mtime,
-                    "suspicious": suspicious, "yara_hits": yara_hits, "magic_hits": magic_hits,
-                    "entropy": round(entropy, 2), "double_extension": double_ext, "is_hidden": is_hidden,
-                    "intel_report": intel_report
+                    "filename": fname,
+                    "path": fpath,
+                    "extension": ext,
+                    "size_bytes": stat.st_size,
+                    "size_human": self._fmt_size(stat.st_size),
+                    "sha256": sha256,
+                    "sha256_partial": partial,
+                    "mtime": mtime,
+                    "suspicious": suspicious,
+                    "yara_hits": yara_hits,
+                    "magic_hits": magic_hits,
+                    "entropy": round(entropy, 2),
+                    "double_extension": double_ext,
+                    "is_hidden": is_hidden,
+                    "zone_identifier": zone_info,
+                    "intel_report": intel_report,
                 }
-            except Exception as e: 
+            except Exception as e:
                 log.debug("File stat failure on %s: %s", fpath, e)
                 return None
 
@@ -184,34 +236,40 @@ class FileForensics:
         with ThreadPoolExecutor(max_workers=4) as pool:
             try:
                 for result in pool.map(_inspect, all_files, timeout=30):
-                    if result: 
+                    if result:
                         records.append(result)
                         if result["suspicious"]:
                             self._quarantine_artifact(result)
             except Exception as e:
                 log.error("Forensic pool error: %s", e)
         records.sort(key=lambda r: (not r["suspicious"], -r["size_bytes"]))
-        return records
+        device.file_forensics = records
 
     def _quarantine_artifact(self, record: Dict):
         """Securely preserve evidence into a quarantine zone."""
+        sha256 = record.get("sha256")
+        if not sha256:
+            return
         q_root = os.path.join(os.getcwd(), "quarantine", datetime.now().strftime("%Y%m%d"))
         try:
             os.makedirs(q_root, exist_ok=True)
-            dest = os.path.join(q_root, record["sha256"])
+            dest = os.path.join(q_root, sha256)
             if not os.path.exists(dest):
                 import shutil
                 import json
                 shutil.copy2(record["path"], dest)
-                with open(dest + ".meta.json", "w") as f:
+                with open(dest + ".meta.json", "w", encoding="utf-8") as f:
                     json.dump({
                         "original_path": record["path"],
-                        "sha256": record["sha256"],
+                        "sha256": sha256,
                         "timestamp": datetime.now().isoformat(),
-                        "reason": f"Suspicious extension {record['extension']} or entropy {record.get('entropy')} or Magic/YARA hit",
+                        "reason": (
+                            f"Suspicious extension {record['extension']} or "
+                            f"entropy {record.get('entropy')} or Magic/YARA hit"
+                        ),
                         "yara_hits": record.get("yara_hits", []),
                         "entropy": record.get("entropy"),
-                        "double_extension": record.get("double_extension")
+                        "double_extension": record.get("double_extension"),
                     }, f, indent=2)
                 log.info("Forensic artifact quarantined: %s", record["filename"])
         except Exception as e:

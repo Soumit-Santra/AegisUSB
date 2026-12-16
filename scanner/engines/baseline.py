@@ -12,33 +12,55 @@ import threading
 import subprocess
 import re
 import glob
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Set, Dict, Tuple, Any
 from ..core.device import USBDevice
 
 log = logging.getLogger("scanner")
+
+# Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) offset in seconds
+_FILETIME_EPOCH_DIFF = 11644473600
+
+
+def _filetime_to_datetime(filetime: int) -> Optional[datetime]:
+    """Convert a Windows FILETIME (100ns ticks since 1601-01-01) to UTC datetime."""
+    try:
+        if not filetime or filetime <= 0:
+            return None
+        ts = (filetime / 10_000_000) - _FILETIME_EPOCH_DIFF
+        if ts <= 0:
+            return None
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+
 
 def _fmt_size(size_str: str) -> str:
     try:
         if not size_str or size_str == "0" or size_str.lower() == "unknown":
             return "Unknown"
         clean = re.sub(r'[^\d.]', '', str(size_str))
-        if not clean: return "Unknown"
+        if not clean:
+            return "Unknown"
         val = float(clean)
-        if val <= 0: return "Unknown"
+        if val <= 0:
+            return "Unknown"
         units = ["B", "KB", "MB", "GB", "TB"]
         idx = 0
-        while val >= 1024 and idx < len(units)-1:
-            val /= 1024; idx += 1
+        while val >= 1024 and idx < len(units) - 1:
+            val /= 1024
+            idx += 1
         return f"{val:.1f} {units[idx]}"
-    except: return "Unknown"
+    except Exception:
+        return "Unknown"
+
 
 class BehavioralBaseline:
     """
     Forensic Baseline Engine for tracking hardware history.
-    
-    Identifies anomalies by comparing current device connections against a 
-    persistent history of known serial numbers, vendors, and authorized 
+
+    Identifies anomalies by comparing current device connections against a
+    persistent history of known serial numbers, vendors, and authorized
     connection time windows.
     """
     WORKING_HOURS = (6, 22)
@@ -46,7 +68,9 @@ class BehavioralBaseline:
 
     def __init__(self, conn=None, db_lock=None):
         self.conn, self.db_lock = conn, db_lock or threading.Lock()
-        self._known_vendors, self._known_serials, self._known_users = set(), set(), set()
+        self._known_vendors: Set[str] = set()
+        self._known_serials: Set[str] = set()
+        self._known_users: Set[str] = set()
         self._load_baseline()
 
     def _load_baseline(self):
@@ -54,52 +78,55 @@ class BehavioralBaseline:
         try:
             if os.path.exists(self._JSON_FILE):
                 with open(self._JSON_FILE, encoding="utf-8") as f:
-                    data = json.load(f).get(platform.node(), {})
-                    for v in data.get("vendors", []): self._known_vendors.add(v.lower())
-                    for s in data.get("serials", []): self._known_serials.add(s)
-                    for u in data.get("users", []):   self._known_users.add(u.lower())
+                    raw = json.load(f)
+                data = raw.get(platform.node(), {}) if isinstance(raw, dict) else {}
+                for v in data.get("vendors", []):
+                    self._known_vendors.add(str(v).lower().strip())
+                for s in data.get("serials", []):
+                    self._known_serials.add(str(s).upper().strip())
+                for u in data.get("users", []):
+                    self._known_users.add(str(u).lower().strip())
         except Exception as e:
             log.debug("Forensic Baseline: Persistence load failure: %s", e)
 
-    def _get_reg_safe(self, key, val_name):
-        import winreg
-        try:
-            val, _ = winreg.QueryValueEx(key, val_name)
-            if isinstance(val, str) and ";" in val:
-                return val.split(";")[-1].strip()
-            return val
-        except Exception as e: 
-            log.debug("Registry: Failed to read %s: %s", val_name, e)
-            return "Unknown"
-
     def update(self, device: USBDevice):
         """Safely record new hardware into the persistent history."""
-        modified = False
-        serial = (device.serial_number or "UNKNOWN").upper()
-        if serial != "UNKNOWN" and serial not in self._known_serials:
-            self._known_serials.add(serial)
-            modified = True
-        
-        v_name = (device.vendor_name or "").lower().strip()
-        if v_name and v_name not in self._known_vendors:
-            self._known_vendors.add(v_name)
-            modified = True
+        with self.db_lock:
+            modified = False
+            serial = (device.serial_number or "UNKNOWN").upper().strip()
+            if serial and serial != "UNKNOWN" and serial not in self._known_serials:
+                self._known_serials.add(serial)
+                modified = True
 
-        if modified:
-            self._save_history()
+            v_name = (device.vendor_name or "").lower().strip()
+            if v_name and v_name != "unknown" and v_name not in self._known_vendors:
+                self._known_vendors.add(v_name)
+                modified = True
+
+            if modified:
+                self._save_history()
 
     def _save_history(self):
-        """Persist updated history into the local forensic database."""
+        """Persist updated history into the local baseline file without clobbering other hosts."""
         try:
+            all_data: Dict[str, Any] = {}
+            if os.path.exists(self._JSON_FILE):
+                try:
+                    with open(self._JSON_FILE, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                        if isinstance(existing, dict):
+                            all_data = existing
+                except Exception:
+                    all_data = {}
+
+            all_data[platform.node()] = {
+                "vendors": sorted(self._known_vendors),
+                "serials": sorted(self._known_serials),
+                "users": sorted(self._known_users),
+                "last_updated": datetime.now(timezone.utc).isoformat(),
+            }
             with open(self._JSON_FILE, "w", encoding="utf-8") as f:
-                json.dump({
-                    platform.node(): {
-                        "vendors": list(self._known_vendors),
-                        "serials": list(self._known_serials),
-                        "users":   list(self._known_users),
-                        "last_updated": datetime.now().isoformat()
-                    }
-                }, f, indent=2)
+                json.dump(all_data, f, indent=2)
         except Exception as e:
             log.debug("Failed to save baseline history: %s", e)
 
@@ -112,19 +139,24 @@ class BehavioralBaseline:
         """Unified Processor Interface: Perform high-fidelity anomaly discovery."""
         now = device.last_connect or datetime.now()
         v_name = (device.vendor_name or "").strip()
-        
+
         # 1. Forensic Integrity Check (Whitelisted Noise Reduction)
-        if v_name in self.SYSTEM_WHITELIST: 
+        if v_name in self.SYSTEM_WHITELIST:
             return
 
         # 2. Immutable Hardware Signature Check (VID:PID)
         try:
             hw_sig = f"{device.vendor_id}:{device.product_id}".lower()
+            serial_norm = (device.serial_number or "").upper().strip()
             if hw_sig != "0000:0000":
-                # Check if this specific serial number is new
-                new_serial = self._known_serials and device.serial_number not in self._known_serials
+                with self.db_lock:
+                    known_serials = set(self._known_serials)
+                    known_vendors = set(self._known_vendors)
+
+                # Check if this specific serial number is new (normalize case to match update())
+                new_serial = bool(known_serials) and bool(serial_norm) and serial_norm not in known_serials
                 # Check if this entire BRAND is new to this machine
-                new_vendor = v_name and self._known_vendors and v_name.lower() not in self._known_vendors
+                new_vendor = bool(v_name) and bool(known_vendors) and v_name.lower() not in known_vendors
 
                 if new_serial:
                     label = f"{v_name} ({hw_sig})" if v_name else hw_sig
@@ -132,16 +164,18 @@ class BehavioralBaseline:
                     if new_vendor:
                         device.anomaly_alerts.append(f"NEW_VENDOR_ORIGIN: Brand '{v_name}' has no history on this host")
 
-            # 3. Forensic Timeline Check
-            if not (self.WORKING_HOURS[0] <= now.hour < self.WORKING_HOURS[1]):
-                device.anomaly_alerts.append(f"UNAUTHORIZED_TIME: connected at {now.strftime('%H:%M')}")
+            # 3. Forensic Timeline Check (use local hour if timezone-aware UTC)
+            local_dt = now.astimezone() if now.tzinfo is not None else now
+            if not (self.WORKING_HOURS[0] <= local_dt.hour < self.WORKING_HOURS[1]):
+                device.anomaly_alerts.append(f"UNAUTHORIZED_TIME: connected at {local_dt.strftime('%H:%M')}")
         except Exception as e:
             log.error("Baseline Process failure on %s: %s", device.serial_number, e)
+
 
 class WindowsDiscovery:
     """
     Hardware discovery engine for Windows systems.
-    
+
     Uses a multi-layered approach involving the Windows Registry, WMI, and
     CIM instances to reconstruct both historic and live USB hardware state.
     """
@@ -155,38 +189,92 @@ class WindowsDiscovery:
     CLASS_MAP = {
         "{4d36e96b-e325-11ce-bfc1-08002be10318}": "Keyboard",
         "{4d36e96f-e325-11ce-bfc1-08002be10318}": "Mice",
-        "{36fc9e60-c465-11cf-8056-444553540000}": "USB Hub",
+        "{36fc9e60-c465-11cf-8056-444553540000}": "USB Device",
         "{4d36e972-e325-11ce-bfc1-08002be10318}": "Network Adapter",
         "{745a17a0-74d3-11d0-b6fe-00a0c90f57da}": "HID Device",
     }
 
+    MICROCONTROLLER_VIDS = {
+        "239a",  # Adafruit
+        "2e8a",  # Raspberry Pi (RP2040/Pico)
+        "2341",  # Arduino
+        "1b4f",  # SparkFun
+        "16c0",  # Teensy / VOTI
+        "303a",  # Espressif
+        "1a86",  # QinHeng (CH340 / BadUSB clones)
+        "04d9",  # Holtek (BadUSB)
+        "10c4",  # Silicon Labs CP210x
+        "0403",  # FTDI
+        "03eb",  # Atmel / Microchip DFU
+    }
+
+    _NULL_CONTAINER_ID = "{00000000-0000-0000-0000-000000000000}"
+
+    @staticmethod
+    def _clean_serial(raw_serial: str) -> str:
+        """
+        Normalize a Windows PnP instance/serial key without colliding instance IDs.
+        Windows-generated port instance IDs look like '7&1a2b3c4d&0&0000';
+        hardware serials look like '4C5300012345&0'.
+        """
+        s = (raw_serial or "").strip()
+        if not s:
+            return "UNKNOWN"
+        parts = s.split("&")
+        if len(parts) > 1 and parts[0].isdigit() and len(parts[0]) <= 2:
+            # Keep the full instance ID (stripping only trailing interface '&0000' if 4+ parts)
+            return "&".join(parts[:3]) if len(parts) >= 3 else s
+        return parts[0]
+
+    @staticmethod
+    def _infer_device_type(device_class: Optional[str]) -> Optional[str]:
+        if not device_class:
+            return None
+        dc = device_class.lower()
+        if "storage" in dc:
+            return "Storage"
+        if "network" in dc:
+            return "Network Adapter"
+        if dc in ("keyboard", "mice", "hid device"):
+            return "HID"
+        if "hub" in dc:
+            return "Hub"
+        return device_class
+
     def scan(self) -> List[USBDevice]:
         """
         Orchestrate a comprehensive USB hardware scan on Windows.
-        
+
         Merges results from hardware storage, generic USB stacks, HID stacks,
         and WMI for the most accurate forensic picture.
         """
-        devices = []
+        devices: List[USBDevice] = []
         try:
             import winreg
             with winreg.ConnectRegistry(None, winreg.HKEY_LOCAL_MACHINE) as reg:
-                #  Branch 1: Specialized Storage Info 
                 devices.extend(self._scan_usbstor(reg))
-                #  Branch 2: Generic USB Info (All Devices) 
                 devices.extend(self._scan_usb(reg))
-                #  Branch 3: Input Devices (Mice/Keyboards) 
                 devices.extend(self._scan_hid(reg))
-                
+
                 self._enrich_usb_info(reg, devices)
                 self._add_mount_info(reg, devices)
                 self._add_timestamps(devices)
         except Exception as e:
             log.warning("Windows scan limited: %s", e)
-        
-        # Merge with WMI results for live devices
+
         wmi_devices = self._scan_with_wmi()
-        return self._merge_devices(devices, wmi_devices)
+        all_devices = devices + wmi_devices
+        self._correlate_compound_badusb(all_devices)
+        merged = self._merge_devices(devices, wmi_devices)
+        for d in merged:
+            if (d.vendor_id or "").lower() in self.MICROCONTROLLER_VIDS:
+                d.properties["microcontroller_vid"] = True
+                if not d.device_type or d.device_type in ("USB Device", "USB Composite"):
+                    d.device_type = "Microcontroller"
+            if not d.device_type and d.device_class:
+                d.device_type = self._infer_device_type(d.device_class)
+        self._scan_recent_lnk_artifacts(merged)
+        return merged
 
     def _scan_hid(self, reg) -> List[USBDevice]:
         import winreg
@@ -195,23 +283,34 @@ class WindowsDiscovery:
             with winreg.OpenKey(reg, self.REG_PATHS["hid"]) as key:
                 for i in range(winreg.QueryInfoKey(key)[0]):
                     vid_pid = winreg.EnumKey(key, i)
-                    if "VID_" not in vid_pid and "PID_" not in vid_pid: continue
+                    if "VID_" not in vid_pid and "PID_" not in vid_pid:
+                        continue
                     with winreg.OpenKey(key, vid_pid) as vp_key:
                         for j in range(winreg.QueryInfoKey(vp_key)[0]):
                             serial = winreg.EnumKey(vp_key, j)
                             with winreg.OpenKey(vp_key, serial) as s_key:
                                 friendly = self._get_reg_safe(s_key, "FriendlyName")
-                                mfr      = self._get_reg_safe(s_key, "Mfg")
-                                desc     = self._get_reg_safe(s_key, "DeviceDesc")
-                                guid     = self._get_reg_safe(s_key, "ClassGUID")
+                                mfr = self._get_reg_safe(s_key, "Mfg")
+                                desc = self._get_reg_safe(s_key, "DeviceDesc")
+                                guid = self._get_reg_safe(s_key, "ClassGUID")
+                                container_id = self._get_reg_safe(s_key, "ContainerID").lower()
+                                last_write = _filetime_to_datetime(winreg.QueryInfoKey(s_key)[2])
+                                dev_class = self.CLASS_MAP.get(guid.lower(), "HID Device")
+                                name = friendly if friendly != "Unknown" else (desc if desc != "Unknown" else "HID Device")
+                                props: Dict[str, Any] = {}
+                                if container_id not in ("unknown", "", self._NULL_CONTAINER_ID):
+                                    props["container_id"] = container_id
                                 devices.append(USBDevice(
                                     vendor_id=self._parse_pnp(vid_pid, "VID"),
                                     product_id=self._parse_pnp(vid_pid, "PID"),
-                                    serial_number=serial.split("&")[0],
-                                    friendly_name=friendly or desc,
-                                    vendor_name=mfr,
-                                    product_description=desc,
-                                    device_class=self.CLASS_MAP.get(guid.lower(), "HID Device")
+                                    serial_number=self._clean_serial(serial),
+                                    friendly_name=name,
+                                    vendor_name=None if mfr == "Unknown" else mfr,
+                                    product_description=None if desc == "Unknown" else desc,
+                                    device_class=dev_class,
+                                    device_type=self._infer_device_type(dev_class),
+                                    last_connect=last_write,
+                                    properties=props,
                                 ))
         except Exception as e:
             log.debug("HID registry scan incomplete: %s", e)
@@ -224,21 +323,49 @@ class WindowsDiscovery:
             with winreg.OpenKey(reg, self.REG_PATHS["usb"]) as key:
                 for i in range(winreg.QueryInfoKey(key)[0]):
                     vid_pid = winreg.EnumKey(key, i)
-                    if "VID_" not in vid_pid and "PID_" not in vid_pid: continue
+                    if "VID_" not in vid_pid and "PID_" not in vid_pid:
+                        continue
                     with winreg.OpenKey(key, vid_pid) as vp_key:
                         for j in range(winreg.QueryInfoKey(vp_key)[0]):
                             serial = winreg.EnumKey(vp_key, j)
                             with winreg.OpenKey(vp_key, serial) as s_key:
                                 friendly = self._get_reg_safe(s_key, "FriendlyName")
-                                mfr      = self._get_reg_safe(s_key, "Mfg")
-                                desc     = self._get_reg_safe(s_key, "DeviceDesc")
+                                mfr = self._get_reg_safe(s_key, "Mfg")
+                                desc = self._get_reg_safe(s_key, "DeviceDesc")
+                                guid = self._get_reg_safe(s_key, "ClassGUID")
+                                service = self._get_reg_safe(s_key, "Service")
+                                parent_prefix = self._get_reg_safe(s_key, "ParentIdPrefix")
+                                container_id = self._get_reg_safe(s_key, "ContainerID").lower()
+                                last_write = _filetime_to_datetime(winreg.QueryInfoKey(s_key)[2])
+                                svc_lo = service.lower() if service != "Unknown" else ""
+                                desc_lo = desc.lower() if desc != "Unknown" else ""
+                                if svc_lo in ("usbhub", "usbhub3", "usbehci", "usbxhci", "usbuhci", "usbohci") or "hub" in desc_lo:
+                                    dev_class = "USB Hub"
+                                elif svc_lo == "hidusb" or "input device" in desc_lo:
+                                    dev_class = "HID Device"
+                                elif svc_lo in ("usbstor", "uaspstor"):
+                                    dev_class = "Mass Storage"
+                                elif svc_lo == "usbccgp" or "composite" in desc_lo:
+                                    dev_class = "USB Composite"
+                                else:
+                                    dev_class = self.CLASS_MAP.get(guid.lower())
+                                name = friendly if friendly != "Unknown" else (desc if desc != "Unknown" else "USB Device")
+                                props: Dict[str, Any] = {}
+                                if parent_prefix != "Unknown":
+                                    props["parent_id_prefix"] = parent_prefix
+                                if container_id not in ("unknown", "", self._NULL_CONTAINER_ID):
+                                    props["container_id"] = container_id
                                 devices.append(USBDevice(
                                     vendor_id=self._parse_pnp(vid_pid, "VID"),
                                     product_id=self._parse_pnp(vid_pid, "PID"),
-                                    serial_number=serial.split("&")[0],
-                                    friendly_name=friendly or desc,
-                                    vendor_name=mfr,
-                                    product_description=desc
+                                    serial_number=self._clean_serial(serial),
+                                    friendly_name=name,
+                                    vendor_name=None if mfr == "Unknown" else mfr,
+                                    product_description=None if desc == "Unknown" else desc,
+                                    device_class=dev_class,
+                                    device_type=self._infer_device_type(dev_class),
+                                    last_connect=last_write,
+                                    properties=props,
                                 ))
         except Exception as e:
             log.debug("USB registry scan incomplete: %s", e)
@@ -251,43 +378,177 @@ class WindowsDiscovery:
             with winreg.OpenKey(reg, self.REG_PATHS["usbstor"]) as key:
                 for i in range(winreg.QueryInfoKey(key)[0]):
                     vp = winreg.EnumKey(key, i)
+                    ven_name = self._parse_vp(vp, "vid")
+                    prod_name = self._parse_vp(vp, "pid")
                     with winreg.OpenKey(key, vp) as vp_key:
                         for j in range(winreg.QueryInfoKey(vp_key)[0]):
                             serial = winreg.EnumKey(vp_key, j)
                             with winreg.OpenKey(vp_key, serial) as s_key:
                                 friendly = self._get_reg_safe(s_key, "FriendlyName")
+                                container_id = self._get_reg_safe(s_key, "ContainerID").lower()
+                                last_write = _filetime_to_datetime(winreg.QueryInfoKey(s_key)[2])
+                                fallback_name = f"{ven_name} {prod_name}".strip()
+                                name = friendly if friendly != "Unknown" else (fallback_name or "USB Mass Storage")
+                                props: Dict[str, Any] = {}
+                                if container_id not in ("unknown", "", self._NULL_CONTAINER_ID):
+                                    props["container_id"] = container_id
                                 devices.append(USBDevice(
-                                    vendor_id=self._parse_vp(vp, "vid"),
-                                    product_id=self._parse_vp(vp, "pid"),
-                                    serial_number=serial.split("&")[0],
-                                    friendly_name=friendly,
-                                    device_class="Mass Storage"
+                                    vendor_id="0000",
+                                    product_id="0000",
+                                    serial_number=self._clean_serial(serial),
+                                    friendly_name=name,
+                                    vendor_name=None if ven_name in ("0000", "Unknown", "") else ven_name,
+                                    product_description=None if prod_name in ("0000", "Unknown", "") else prod_name,
+                                    device_class="Mass Storage",
+                                    device_type="Storage",
+                                    last_connect=last_write,
+                                    properties=props,
                                 ))
         except Exception as e:
             log.debug("USBSTOR registry scan incomplete: %s", e)
         return devices
 
+    def _parse_wmi_disk_records(self, data: Any) -> List[USBDevice]:
+        """Convert WMI/CIM USB disk + partition + logical drive payloads to USBDevice records."""
+        if not data:
+            return []
+        if not isinstance(data, list):
+            data = [data]
+        devices: List[USBDevice] = []
+        for item in data:
+            pnp = item.get("PNPDeviceID", "")
+            drives = item.get("DriveLetters") or []
+            if isinstance(drives, str):
+                drives = [drives]
+            drive_str = ", ".join(sorted({str(d).strip() for d in drives if d})) or None
+            props: Dict[str, Any] = {}
+            if pnp:
+                props["pnp_device_id"] = pnp
+            props["is_live"] = True
+            devices.append(USBDevice(
+                vendor_id=self._parse_pnp(pnp, "VID"),
+                product_id=self._parse_pnp(pnp, "PID"),
+                serial_number=self._clean_serial(item.get("SerialNumber") or ""),
+                friendly_name=item.get("Model") or "USB Disk Drive",
+                size=_fmt_size(str(item.get("Size", ""))),
+                drive_letter=drive_str,
+                is_bootable=bool(item.get("Bootable", False)),
+                device_class="Mass Storage",
+                device_type="Storage",
+                properties=props,
+            ))
+        return devices
+
     def _scan_with_wmi(self) -> List[USBDevice]:
-        devices = []
         try:
-            ps = 'Get-CimInstance Win32_DiskDrive | Where-Object { $_.InterfaceType -eq "USB" } | Select Model,SerialNumber,Size,PNPDeviceID | ConvertTo-Json'
-            res = subprocess.run(["powershell", "-Command", ps], capture_output=True, text=True, timeout=10)
-            if res.returncode == 0 and res.stdout:
-                data = json.loads(res.stdout)
-                if not isinstance(data, list): data = [data]
-                for item in data:
-                    pnp = item.get("PNPDeviceID", "")
-                    devices.append(USBDevice(
-                        vendor_id=self._parse_pnp(pnp, "VID"),
-                        product_id=self._parse_pnp(pnp, "PID"),
-                        serial_number=(item.get("SerialNumber") or "").strip(),
-                        friendly_name=item.get("Model"),
-                        size=_fmt_size(str(item.get("Size", ""))),
-                        device_class="Mass Storage"
-                    ))
+            ps = (
+                '$disks = Get-CimInstance Win32_DiskDrive | Where-Object { $_.InterfaceType -eq "USB" }; '
+                '$out = foreach ($d in $disks) { '
+                '  $parts = Get-CimAssociatedInstance -InputObject $d -ResultClassName Win32_DiskPartition; '
+                '  $boot = [bool]($parts | Where-Object { $_.Bootable -eq $true }); '
+                '  $letters = @(); '
+                '  foreach ($p in $parts) { '
+                '    $lds = Get-CimAssociatedInstance -InputObject $p -ResultClassName Win32_LogicalDisk; '
+                '    foreach ($l in $lds) { if ($l.DeviceID) { $letters += $l.DeviceID } } '
+                '  }; '
+                '  [PSCustomObject]@{ Model=$d.Model; SerialNumber=$d.SerialNumber; Size=$d.Size; '
+                '    PNPDeviceID=$d.PNPDeviceID; Bootable=$boot; DriveLetters=$letters } '
+                '}; '
+                '$out | ConvertTo-Json -Depth 3'
+            )
+            res = subprocess.run(["powershell", "-Command", ps], capture_output=True, text=True, timeout=12)
+            if res.returncode == 0 and res.stdout.strip():
+                return self._parse_wmi_disk_records(json.loads(res.stdout))
         except Exception as e:
             log.debug("WMI disk enumeration failed: %s", e)
-        return devices
+        return []
+
+    def _correlate_compound_badusb(self, devices: List[USBDevice]) -> None:
+        """
+        Detect compound BadUSB hardware (e.g. Bash Bunny / Flipper / O.MG) where a single
+        physical device (same ContainerID) exposes both HID/Keyboard and Mass Storage.
+        """
+        by_container: Dict[str, List[USBDevice]] = {}
+        for d in devices:
+            cid = (d.properties or {}).get("container_id", "").lower()
+            if cid and cid != self._NULL_CONTAINER_ID:
+                by_container.setdefault(cid, []).append(d)
+
+        for cid, group in by_container.items():
+            has_hid = any(
+                (d.device_class in ("Keyboard", "Mice", "HID Device") or d.device_type == "HID")
+                for d in group
+            )
+            has_storage = any(
+                (d.device_class == "Mass Storage" or d.device_type == "Storage" or bool(d.drive_letter))
+                for d in group
+            )
+            if has_hid and has_storage:
+                classes = sorted({d.device_class or d.device_type or "Unknown" for d in group})
+                msg = (
+                    f"COMPOUND_HID_STORAGE: Hardware container {cid} exposes both "
+                    f"HID and Mass Storage ({', '.join(classes)})"
+                )
+                drives = ", ".join(sorted({d.drive_letter for d in group if d.drive_letter}))
+                for d in group:
+                    d.properties["badusb_alert"] = msg
+                    d.properties["compound_classes"] = classes
+                    if drives and not d.drive_letter:
+                        d.drive_letter = drives
+                    if msg not in d.spoof_alerts:
+                        d.spoof_alerts.append(msg)
+
+    def _scan_recent_lnk_artifacts(self, devices: List[USBDevice], recent_dir: Optional[str] = None) -> None:
+        """Correlate Windows Recent .lnk files targeting USB drive letters."""
+        if recent_dir is None:
+            appdata = os.environ.get("APPDATA")
+            if not appdata:
+                return
+            recent_dir = os.path.join(appdata, "Microsoft", "Windows", "Recent")
+        if not os.path.isdir(recent_dir):
+            return
+
+        drive_to_devs: Dict[str, List[USBDevice]] = {}
+        for d in devices:
+            if not d.drive_letter:
+                continue
+            for dl in d.drive_letter.split(","):
+                dl_clean = dl.strip().rstrip("\\").upper()
+                if dl_clean and dl_clean != "C:":
+                    drive_to_devs.setdefault(dl_clean, []).append(d)
+
+        if not drive_to_devs:
+            return
+
+        try:
+            lnk_paths = sorted(
+                (
+                    os.path.join(recent_dir, f)
+                    for f in os.listdir(recent_dir)
+                    if f.lower().endswith(".lnk")
+                ),
+                key=lambda p: os.path.getmtime(p),
+                reverse=True,
+            )[:300]
+
+            for lpath in lnk_paths:
+                try:
+                    with open(lpath, "rb") as fh:
+                        raw = fh.read(16384)
+                    text = f"{raw.decode('latin-1', errors='ignore')}\n{raw.decode('utf-16le', errors='ignore')}"
+                    for drive_prefix, targets in drive_to_devs.items():
+                        pattern = re.compile(rf"{re.escape(drive_prefix)}\\[^\x00-\x1f\"<>|]+", re.IGNORECASE)
+                        m = pattern.search(text)
+                        if m:
+                            entry = f"{os.path.basename(lpath)} -> {m.group(0)[:120]}"
+                            for d in targets:
+                                recent = d.properties.setdefault("recent_files", [])
+                                if entry not in recent and len(recent) < 10:
+                                    recent.append(entry)
+                except OSError:
+                    continue
+        except Exception as e:
+            log.debug("Recent LNK correlation skipped: %s", e)
 
     def _enrich_usb_info(self, reg, devices):
         import winreg
@@ -298,39 +559,65 @@ class WindowsDiscovery:
                     with winreg.OpenKey(key, vp_str) as vp_key:
                         for j in range(winreg.QueryInfoKey(vp_key)[0]):
                             serial = winreg.EnumKey(vp_key, j)
-                            clean_s = serial.split("&")[0].upper().strip()
-                            for d in devices:
-                                if d.serial_number.upper().strip() == clean_s:
-                                    # We found a match! Capture real IDs
-                                    if d.vendor_id == "0000": d.vendor_id = self._parse_pnp(vp_str, "VID")
-                                    if d.product_id == "0000": d.product_id = self._parse_pnp(vp_str, "PID")
-                                    
-                                    with winreg.OpenKey(vp_key, serial) as s_key:
-                                        if not d.vendor_name or d.vendor_name == "Unknown":
-                                            d.vendor_name = self._get_reg_safe(s_key, "Mfg")
-                                        if not d.product_description or d.product_description == "Unknown":
-                                            d.product_description = self._get_reg_safe(s_key, "DeviceDesc")
+                            clean_s = self._clean_serial(serial).upper()
+                            with winreg.OpenKey(vp_key, serial) as s_key:
+                                parent_prefix = self._get_reg_safe(s_key, "ParentIdPrefix").upper()
+                                mfr = self._get_reg_safe(s_key, "Mfg")
+                                desc = self._get_reg_safe(s_key, "DeviceDesc")
+                                last_write = _filetime_to_datetime(winreg.QueryInfoKey(s_key)[2])
+                                for d in devices:
+                                    d_serial = (d.serial_number or "").upper().strip()
+                                    matched = (d_serial == clean_s) or (
+                                        parent_prefix != "UNKNOWN" and d_serial.startswith(parent_prefix)
+                                    )
+                                    if matched:
+                                        if d.vendor_id == "0000":
+                                            d.vendor_id = self._parse_pnp(vp_str, "VID")
+                                        if d.product_id == "0000":
+                                            d.product_id = self._parse_pnp(vp_str, "PID")
+                                        if (not d.vendor_name or d.vendor_name == "Unknown") and mfr != "Unknown":
+                                            d.vendor_name = mfr
+                                        if (not d.product_description or d.product_description == "Unknown") and desc != "Unknown":
+                                            d.product_description = desc
+                                        if last_write and (not d.last_connect or last_write > d.last_connect):
+                                            d.last_connect = last_write
         except Exception as e:
             log.debug("USB enrichment pass failed: %s", e)
 
     def _add_mount_info(self, reg, devices):
         import winreg
         try:
+            drive_map: Dict[str, List[str]] = {}
             with winreg.OpenKey(reg, self.REG_PATHS["mounted"]) as key:
                 for i in range(winreg.QueryInfoKey(key)[1]):
                     name, val, _ = winreg.EnumValue(key, i)
-                    if "DosDevices" in name:
+                    if "\\DosDevices\\" in name and isinstance(val, bytes):
                         dl = name.replace("\\DosDevices\\", "")
-                        if isinstance(val, bytes):
-                            vstr = val.decode("utf-16le", errors="ignore")
-                            for d in devices:
-                                if d.serial_number.lower() in vstr.lower(): d.drive_letter = dl
+                        vstr = val.decode("utf-16le", errors="ignore").lower()
+                        for d in devices:
+                            if d.device_class != "Mass Storage" and d.device_type != "Storage":
+                                continue
+                            s_lo = (d.serial_number or "").lower().strip()
+                            # Guard against short/generic serial collisions
+                            if len(s_lo) < 4:
+                                continue
+                            if re.search(rf"(?:^|[#&\\]){re.escape(s_lo)}(?:[#&\\]|$)", vstr):
+                                drive_map.setdefault(d.serial_number, [])
+                                if dl not in drive_map[d.serial_number]:
+                                    drive_map[d.serial_number].append(dl)
+
+            for d in devices:
+                letters = drive_map.get(d.serial_number)
+                if letters:
+                    d.drive_letter = ", ".join(sorted(letters))
         except Exception as e:
             log.debug("Mount point resolution failed: %s", e)
 
     def _add_timestamps(self, devices):
-        # Placeholder for SetupAPI and EventLog enrichment recovered from context
-        pass
+        """Ensure timeline fields are normalized when registry LastWrite times were recovered."""
+        for d in devices:
+            if d.last_connect and not d.first_connect:
+                d.first_connect = d.last_connect
 
     def _get_reg_safe(self, key, val_name):
         import winreg
@@ -344,9 +631,11 @@ class WindowsDiscovery:
             return "Unknown"
 
     def _parse_vp(self, s, key):
-        if key == "vid": m = re.search(r"Ven_([^_&]+)", s)
-        else: m = re.search(r"Prod_([^_&]+)", s)
-        return m.group(1)[:16] if m else "0000"
+        if key == "vid":
+            m = re.search(r"Ven_([^_&]+)", s)
+        else:
+            m = re.search(r"Prod_([^_&]+)", s)
+        return m.group(1)[:32].strip() if m else "Unknown"
 
     def _parse_pnp(self, s, key):
         m = re.search(rf"{key}_([0-9A-F]{{4}})", s, re.I)
@@ -354,34 +643,51 @@ class WindowsDiscovery:
 
     def _merge_devices(self, reg_devs, wmi_devs):
         """Intelligently merge devices from multiple sources by Serial Number."""
-        unique = {} # Key: serial.upper()
-        
+        unique: Dict[str, USBDevice] = {}
+
         for d in reg_devs + wmi_devs:
-            s = (d.serial_number or "").split("&")[0].upper().strip()
-            if not s or s == "UNKNOWN": continue
-            
+            s = self._clean_serial(d.serial_number).upper()
+            if not s or s == "UNKNOWN":
+                continue
+
             if s not in unique:
                 unique[s] = d
             else:
                 existing = unique[s]
-                # Prioritize 'Real' IDs over '0000' fallbacks
                 if existing.vendor_id == "0000" and d.vendor_id != "0000":
                     existing.vendor_id = d.vendor_id
                 if existing.product_id == "0000" and d.product_id != "0000":
                     existing.product_id = d.product_id
-                
-                # Prioritize descriptive fields
+
                 if (not existing.friendly_name or "Unknown" in existing.friendly_name) and d.friendly_name:
                     existing.friendly_name = d.friendly_name
                 if (not existing.vendor_name or "Unknown" in existing.vendor_name) and d.vendor_name:
                     existing.vendor_name = d.vendor_name
                 if (not existing.product_description or "Unknown" in existing.product_description) and d.product_description:
                     existing.product_description = d.product_description
-                
-                # Keep vital metadata
-                if d.drive_letter: existing.drive_letter = d.drive_letter
-                if d.size and d.size != "Unknown": existing.size = d.size
-                if d.device_path: existing.device_path = d.device_path
+
+                if not existing.device_class and d.device_class:
+                    existing.device_class = d.device_class
+                if not existing.device_type and d.device_type:
+                    existing.device_type = d.device_type
+                if d.drive_letter:
+                    existing.drive_letter = d.drive_letter
+                if d.is_bootable:
+                    existing.is_bootable = True
+                if d.size and d.size != "Unknown":
+                    existing.size = d.size
+                if d.device_path:
+                    existing.device_path = d.device_path
+                if d.last_connect and (not existing.last_connect or d.last_connect > existing.last_connect):
+                    existing.last_connect = d.last_connect
+                if d.first_connect and (not existing.first_connect or d.first_connect < existing.first_connect):
+                    existing.first_connect = d.first_connect
+                if d.spoof_alerts:
+                    for sa in d.spoof_alerts:
+                        if sa not in existing.spoof_alerts:
+                            existing.spoof_alerts.append(sa)
+                if d.properties:
+                    existing.properties.update(d.properties)
 
         return list(unique.values())
 

@@ -47,6 +47,8 @@ class USBDevice:
     file_forensics: List[Dict[str, Any]] = field(default_factory=list)
     payload_alerts: List[Dict[str, Any]] = field(default_factory=list)
     process_alerts: List[Dict[str, Any]] = field(default_factory=list)
+    memory_alerts: List[Dict[str, Any]] = field(default_factory=list)
+    network_alerts: List[Dict[str, Any]] = field(default_factory=list)
     network_exfil: List[str] = field(default_factory=list)
     evidence_hash: Optional[str] = None
     case_id: Optional[str] = None

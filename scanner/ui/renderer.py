@@ -4,6 +4,7 @@ AegisUSB UI: Terminal and HTML Rendering.
 Provides sophisticated UI components for displaying forensic scan results in
 both high-fidelity ANSI terminal cards and styled HTML reports.
 """
+import html as html_lib
 import re
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Tuple
@@ -69,35 +70,35 @@ def _vis(s):
 def _rp(s, n):
     return str(s) + ' ' * max(n - _vis(s), 0)
 
-# Box helpers
+# Box helpers (total line width = W + 2)
 def _top(label, W):
-    d = W - _vis(label) - 4
+    d = W - _vis(label) - 3
     return f"{_C_BORDER}\u250c\u2500 {_R}{label}{_C_BORDER} {'\u2500'*max(d,1)}\u2510{_R}"
 
 def _div(label, W):
     if not label: return f"{_C_BORDER}\u251c{'\u2500'*W}\u2524{_R}"
-    d = W - _vis(label) - 6
+    d = W - _vis(label) - 4
     return f"{_C_BORDER}\u251c\u2500\u2500 {_R}{label}{_C_BORDER} {'\u2500'*max(d,1)}\u2524{_R}"
 
 def _bot(W): return f"{_C_BORDER}\u2514{'\u2500'*W}\u2518{_R}"
 
 def _row(content, W):
-    inner = _rp(f"  {content}", W-1)
+    inner = _rp(f"  {content}", W)
     return f"{_C_BORDER}\u2502{_R}{inner}{_C_BORDER}\u2502{_R}"
 
 def _kv(key, value, W, lw=18, vcol=None):
     if vcol is None: vcol = _C_FGL
-    raw_v = str(value); avail = W - lw - 5
+    raw_v = str(value); avail = W - lw - 4
     if len(raw_v) > avail: raw_v = raw_v[:avail-1]+'…'
-    dots_n = W - lw - _vis(raw_v) - 5
+    dots_n = W - lw - _vis(raw_v) - 4
     dots   = f"{_C_DIM}{'·'*max(dots_n,1)}{_R}"
-    inner  = _rp(f"  {_C_LABEL}{key:<{lw}}{_R}{dots} {vcol}{raw_v}{_R}", W-1)
+    inner  = _rp(f"  {_C_LABEL}{key:<{lw}}{_R}{dots} {vcol}{raw_v}{_R}", W)
     return f"{_C_BORDER}\u2502{_R}{inner}{_C_BORDER}\u2502{_R}"
 
 def _alr(icon, msg, col, W):
-    avail = W - 6
+    avail = W - 5
     if _vis(msg) > avail: msg = str(msg)[:avail-1]+'…'
-    inner = _rp(f"  {col}{icon}  {msg}{_R}", W-1)
+    inner = _rp(f"  {col}{icon}  {msg}{_R}", W)
     return f"{_C_BORDER}\u2502{_R}{inner}{_C_BORDER}\u2502{_R}"
 
 class Renderer:
@@ -157,17 +158,19 @@ class Renderer:
                       "└─" if i == len(tl)-1 else "├─"
                 inner = _rp(
                     f"  {_C_DIM}{pfx}{_R}  {_C_TS}{ts}{_R}  "
-                    f"{_C_DIM}│{_R}  {ec}{ev}{_R}", W-1)
+                    f"{_C_DIM}│{_R}  {ec}{ev}{_R}", W)
                 out.append(f"{_C_BORDER}│{_R}{inner}{_C_BORDER}│{_R}")
         elif device.first_connect or device.last_connect:
             out.append(_div(f"{_C_ACCENT}  Timeline  {_R}", W))
             if device.first_connect:
+                fc = device.first_connect.astimezone() if device.first_connect.tzinfo else device.first_connect
                 out.append(_kv("First connect",
-                    device.first_connect.strftime("%Y-%m-%d  %H:%M:%S"), W,
+                    fc.strftime("%Y-%m-%d  %H:%M:%S"), W,
                     vcol=_C_FIRST))
             if device.last_connect:
+                lc = device.last_connect.astimezone() if device.last_connect.tzinfo else device.last_connect
                 out.append(_kv("Last connect",
-                    device.last_connect.strftime("%Y-%m-%d  %H:%M:%S"), W,
+                    lc.strftime("%Y-%m-%d  %H:%M:%S"), W,
                     vcol=_C_LAST))
 
         # Confidence
@@ -179,7 +182,7 @@ class Renderer:
             bar = f"{bc}{'█'*filled}{_fg(237)}{'▒'*empty}{_R}"
             pct = f"{bc}{score}/100{_R}"
             out.append(_div(f"{_C_ACCENT}  Confidence  {_R}", W))
-            score_row = _rp(f"  {_C_LABEL}Score  {_R}{bar}  {pct}", W-1)
+            score_row = _rp(f"  {_C_LABEL}Score  {_R}{bar}  {pct}", W)
             out.append(f"{_C_BORDER}│{_R}{score_row}{_C_BORDER}│{_R}")
             if conf.get("size"):
                 out.append(_kv("  Size source",     conf["size"],     W, vcol=_C_DIM))
@@ -188,9 +191,12 @@ class Renderer:
 
         # Alerts
         all_a = list(device.anomaly_alerts or []) + list(device.spoof_alerts or [])
+        mem_alerts = getattr(device, "memory_alerts", None) or []
+        net_alerts = getattr(device, "network_alerts", None) or []
         props  = device.properties or {}
         if all_a or props.get("badusb_alert") or props.get("exfiltration_alerts") \
-                or device.network_exfil or device.process_alerts or device.payload_alerts:
+                or device.network_exfil or device.process_alerts or device.payload_alerts \
+                or mem_alerts or net_alerts:
             out.append(_div(f"{_C_WARN}  Alerts  {_R}", W))
             if props.get("badusb_alert"):
                 out.append(_alr("⚡", props["badusb_alert"], _C_DANGER, W))
@@ -202,13 +208,21 @@ class Renderer:
                 out.append(_alr("◉", s, _C_DANGER, W))
             for n in (device.network_exfil or []):
                 out.append(_alr("◈", n, _C_CRIT, W))
+            for n in net_alerts[:3]:
+                msg = n.get("message") or n.get("type", "Network Alert")
+                out.append(_alr("◈", msg, _C_CRIT, W))
+            for m in mem_alerts[:3]:
+                msg = m.get("message") or m.get("type", "Memory Anomaly")
+                out.append(_alr("❖", msg, _C_CRIT, W))
             for p in (device.process_alerts or [])[:3]:
                 c = _C_CRIT if p.get("high_risk") else _C_WARN
                 out.append(_alr("⚙",
                     f"PID {p['pid']}  {p['name']}  +{p['started_s_after_connect']}s",
                     c, W))
             for p in (device.payload_alerts or [])[:3]:
-                out.append(_alr("▰", f"{p['name']}: {p['reason'][0]}", _C_CRIT, W))
+                reasons = p.get("reason") or ["Suspicious payload"]
+                name = p.get("name") or p.get("type", "Payload")
+                out.append(_alr("▰", f"{name}: {reasons[0]}", _C_CRIT, W))
 
         # Threat rules
         if device.rule_matches:
@@ -243,6 +257,13 @@ class Renderer:
                 out.append(_alr("▲", f"{f['filename']}  ({f.get('size_human','?')})",
                                  _C_WARN, W))
 
+        # Recent USB file references (from Windows Recent LNK artifacts)
+        recent_files = (device.properties or {}).get("recent_files", [])
+        if recent_files:
+            out.append(_div(f"{_C_ACCENT}  Recent Access  {_R}", W))
+            for rf in recent_files[:5]:
+                out.append(_alr("▪", rf, _C_FGL, W))
+
         # Users
         users = (device.properties or {}).get("users", [])
         if users:
@@ -266,19 +287,22 @@ class Renderer:
         rl_left = f"  {rcol}{_B}{rdot}  Risk Level  {rlabel}{_R}"
         ts_right= f"{_C_DIM}{now_s}  {_R}"
         pad_n   = W - _vis(rl_left) - _vis(ts_right)
-        footer  = _rp(f"{rl_left}{' '*max(pad_n,2)}{ts_right}", W-1)
+        footer  = _rp(f"{rl_left}{' '*max(pad_n,2)}{ts_right}", W)
         out.append(f"{_C_BORDER}│{_R}{footer}{_C_BORDER}│{_R}")
         out.append(_bot(W))
         return "\n".join(out)
     @staticmethod
     def render_html(devices: List[USBDevice], case_id: str = "N/A") -> str:
         """Generate a professional styled HTML forensic report."""
+        esc = html_lib.escape
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        safe_case_id = esc(str(case_id))
         html = [f"""
 <!DOCTYPE html>
 <html>
 <head>
-    <title>AegisUSB Forensic Report - {case_id}</title>
+    <meta charset="utf-8">
+    <title>AegisUSB Forensic Report - {safe_case_id}</title>
     <style>
         body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f4f7f6; color: #333; margin: 40px; }}
         .header {{ background: #2c3e50; color: white; padding: 20px; border-radius: 8px 8px 0 0; }}
@@ -300,35 +324,51 @@ class Renderer:
 </head>
 <body>
     <div class="header"><h1>AegisUSB Forensic Scan Report</h1></div>
-    <div class="meta">Case ID: <strong>{case_id}</strong> | Generated: {now} | Devices: {len(devices)}</div>
+    <div class="meta">Case ID: <strong>{safe_case_id}</strong> | Generated: {esc(now)} | Devices: {len(devices)}</div>
         """]
 
         for d in devices:
-            risk = d.risk_level or "Low"
+            risk = d.risk_level if d.risk_level in ("Critical", "High", "Medium", "Low") else "Low"
+            mem_alerts = getattr(d, "memory_alerts", None) or []
+            net_alerts = getattr(d, "network_alerts", None) or []
             html.append(f"""
-    <div class="device-card {risk}">
-        <h2>{d.friendly_name or 'Unknown Device'} <span style="float:right; font-size: 0.6em; color: #bdc3c7;">{risk.upper()} RISK</span></h2>
-        <p><span class="label">Serial:</span> {d.serial_number}</p>
-        <p><span class="label">VID / PID:</span> {d.vendor_id} / {d.product_id}</p>
-        <p><span class="label">Manufacturer:</span> {d.vendor_name or 'N/A'}</p>
-        <p><span class="label">Device Class:</span> {d.device_class or 'N/A'}</p>
+    <div class="device-card {esc(risk)}">
+        <h2>{esc(d.friendly_name or 'Unknown Device')} <span style="float:right; font-size: 0.6em; color: #bdc3c7;">{esc(risk.upper())} RISK</span></h2>
+        <p><span class="label">Serial:</span> {esc(str(d.serial_number))}</p>
+        <p><span class="label">VID / PID:</span> {esc(str(d.vendor_id))} / {esc(str(d.product_id))}</p>
+        <p><span class="label">Manufacturer:</span> {esc(d.vendor_name or 'N/A')}</p>
+        <p><span class="label">Device Class:</span> {esc(d.device_class or 'N/A')}</p>
 """)
-            if d.anomaly_alerts or d.rule_matches:
+            if d.anomaly_alerts or d.rule_matches or mem_alerts or net_alerts or d.payload_alerts:
                 html.append("<h3>Security Alerts</h3>")
                 for a in d.anomaly_alerts:
-                    html.append(f'<div class="alert">⚠️ {a}</div>')
+                    html.append(f'<div class="alert">⚠️ {esc(str(a))}</div>')
                 for m in d.rule_matches:
-                    tags = " ".join([f'<span class="tag">{t}</span>' for t in (m.tags or [])])
-                    html.append(f'<div class="alert">🛑 <strong>[{m.severity}] {m.rule_name}</strong> - {m.description} {tags}</div>')
+                    tags = " ".join([f'<span class="tag">{esc(str(t))}</span>' for t in (m.tags or [])])
+                    html.append(
+                        f'<div class="alert">🛑 <strong>[{esc(str(m.severity))}] {esc(str(m.rule_name))}</strong>'
+                        f' - {esc(str(m.description))} {tags}</div>'
+                    )
+                for ma in mem_alerts:
+                    html.append(f'<div class="alert">🧬 {esc(str(ma.get("message") or ma.get("type", "Memory Anomaly")))}</div>')
+                for na in net_alerts:
+                    html.append(f'<div class="alert">📡 {esc(str(na.get("message") or na.get("type", "Network Alert")))}</div>')
+                for pa in (d.payload_alerts or []):
+                    reasons = ", ".join(str(r) for r in (pa.get("reason") or []))
+                    html.append(f'<div class="alert">🦠 {esc(str(pa.get("name") or pa.get("type", "Payload")))}: {esc(reasons)}</div>')
 
             if d.file_forensics:
                 html.append("<h3>File Forensics</h3><table><tr><th>File</th><th>Size</th><th>SHA-256</th></tr>")
                 for f in d.file_forensics[:10]:
                     col = 'style="color:red; font-weight:bold;"' if f.get("suspicious") else ""
-                    html.append(f'<tr {col}><td>{f["filename"]}</td><td>{f.get("size_human","?") }</td><td><code>{f.get("sha256","")[:16]}...</code></td></tr>')
+                    html.append(
+                        f'<tr {col}><td>{esc(str(f["filename"]))}</td>'
+                        f'<td>{esc(str(f.get("size_human", "?")))}</td>'
+                        f'<td><code>{esc(str(f.get("sha256", ""))[:16])}...</code></td></tr>'
+                    )
                 html.append("</table>")
-            
+
             html.append("</div>")
 
-        html.append(f'<div class="footer">Generated by AegisUSB Professional Scanner v2.0</div></body></html>')
+        html.append('<div class="footer">Generated by AegisUSB Professional Scanner v2.0</div></body></html>')
         return "\n".join(html)

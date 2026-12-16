@@ -30,20 +30,32 @@ class ProcessCorrelator:
     CORRELATE_WINDOW_S = 60
 
     def process(self, device: USBDevice) -> None:
-        """ Correlate active processes with USB plug-events."""
+        """Correlate active processes with USB plug-events."""
         if not device.last_connect:
             return
 
         connect_ts = device.last_connect.timestamp()
-        drive = None
+        near_boot = False
+        try:
+            boot_ts = psutil.boot_time()
+            near_boot = 0 <= (connect_ts - boot_ts) <= 90
+        except Exception:
+            pass
+
+        drives = []
         if device.drive_letter:
-            drive = device.drive_letter.split(",")[0].strip().rstrip("\\").upper()
+            drives = [
+                d.strip().rstrip("\\").upper()
+                for d in device.drive_letter.split(",")
+                if d.strip()
+            ]
 
         try:
             for proc in psutil.process_iter(["pid", "name", "exe", "create_time", "cmdline"]):
                 try:
                     info = proc.info
                     name_lo = (info.get("name") or "").lower()
+                    exe_up = (info.get("exe") or "").upper()
                     create_ts = info.get("create_time", 0)
                     delta = create_ts - connect_ts
 
@@ -52,24 +64,32 @@ class ProcessCorrelator:
                         continue
 
                     is_risky = name_lo in self.HIGH_RISK_PROCS
+                    launched_from_usb = any(exe_up.startswith(dr) for dr in drives) if drives and exe_up else False
                     open_on_usb = []
 
-                    if drive and is_risky:
+                    if drives and (is_risky or launched_from_usb):
                         try:
                             for of in proc.open_files():
-                                if of.path.upper().startswith(drive):
+                                p_up = of.path.upper()
+                                if any(p_up.startswith(dr) for dr in drives):
                                     open_on_usb.append(of.path)
                         except (psutil.NoSuchProcess, psutil.AccessDenied):
                             pass
 
-                    if is_risky or open_on_usb:
+                    # At Windows boot, internal USB devices enumerate alongside startup shells;
+                    # suppress generic process-name alerts unless tied to the USB drive itself.
+                    if near_boot and not (launched_from_usb or open_on_usb):
+                        continue
+
+                    if is_risky or launched_from_usb or open_on_usb:
                         device.process_alerts.append({
-                            "pid":                    info["pid"],
-                            "name":                   info.get("name"),
+                            "pid": info["pid"],
+                            "name": info.get("name"),
+                            "exe": info.get("exe"),
                             "started_s_after_connect": round(delta, 1),
-                            "high_risk":              is_risky,
-                            "cmdline":                " ".join(info.get("cmdline") or [])[:200],
-                            "open_on_usb":            open_on_usb,
+                            "high_risk": is_risky or launched_from_usb,
+                            "cmdline": " ".join(info.get("cmdline") or [])[:200],
+                            "open_on_usb": open_on_usb,
                         })
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess) as e:
                     log.debug("Process churn during correlation: %s", e)
