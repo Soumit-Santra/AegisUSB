@@ -17,6 +17,9 @@ pywin32; platform_system == "Windows"
 pyudev; platform_system == "Linux"
 evdev; platform_system == "Linux"
 
+# macOS-specific keystroke-burst monitoring (Optional)
+pyobjc-framework-Quartz; platform_system == "Darwin"
+
 # Network Intelligence (PCAP, DNS)
 scapy
 

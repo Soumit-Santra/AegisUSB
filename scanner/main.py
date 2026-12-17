@@ -42,6 +42,7 @@ from scanner.engines.baseline import BehavioralBaseline, WindowsDiscovery, Linux
 from scanner.engines.forensics import FileForensics
 from scanner.engines.hid_monitor import create_keystroke_monitor
 from scanner.engines.id_lookup import USBIDLookup
+from scanner.engines.macos import MacOSDiscovery
 from scanner.engines.memory import MemoryForensicsEngine
 from scanner.engines.network import NetworkIntelEngine
 from scanner.engines.offline import OfflineEvidenceDiscovery
@@ -162,8 +163,12 @@ class ScannerApp:
         self.case_manager = CaseManager(db_path=db_path)
         if offline_dir:
             self.discovery = OfflineEvidenceDiscovery(offline_dir)
+        elif platform.system() == "Windows":
+            self.discovery = WindowsDiscovery()
+        elif platform.system() == "Darwin":
+            self.discovery = MacOSDiscovery()
         else:
-            self.discovery = WindowsDiscovery() if platform.system() == "Windows" else LinuxDiscovery()
+            self.discovery = LinuxDiscovery()
 
         self.pipeline = ScanPipeline(EngineRegistry.get_all())
 

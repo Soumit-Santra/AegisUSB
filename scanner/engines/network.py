@@ -57,7 +57,10 @@ class NetworkIntelEngine:
 
     def _find_associated_interface(self, device: USBDevice) -> Optional[str]:
         """Resolve OS network interface name for a USB network adapter."""
-        if platform.system() != "Windows":
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            return self._find_associated_interface_macos(device)
+        if sys_name != "Windows":
             return self._find_associated_interface_linux(device)
 
         try:
@@ -118,6 +121,45 @@ class NetworkIntelEngine:
                     cur = parent
         except OSError as e:
             log.debug("Linux interface mapping error: %s", e)
+        return None
+
+    @staticmethod
+    def _parse_macos_hardwareports(text: str, device: USBDevice) -> Optional[str]:
+        """Parse `networksetup -listallhardwareports` output to find macOS BSD interface (e.g. en5)."""
+        if not text:
+            return None
+        needles = [
+            s.lower()
+            for s in (device.friendly_name, device.product_description, device.vendor_name)
+            if s and len(s.strip()) > 3
+        ]
+        if not needles:
+            return None
+        current_port = ""
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line.lower().startswith("hardware port:"):
+                current_port = line.split(":", 1)[1].strip().lower()
+            elif line.lower().startswith("device:"):
+                iface = line.split(":", 1)[1].strip()
+                if current_port and any(n in current_port or current_port in n for n in needles):
+                    return iface
+                current_port = ""
+        return None
+
+    def _find_associated_interface_macos(self, device: USBDevice) -> Optional[str]:
+        """Resolve macOS BSD interface (enX) for USB Ethernet/Wi-Fi adapters."""
+        try:
+            res = subprocess.run(
+                ["networksetup", "-listallhardwareports"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0 and res.stdout:
+                return self._parse_macos_hardwareports(res.stdout, device)
+        except Exception as e:
+            log.debug("macOS interface mapping error: %s", e)
         return None
 
     @staticmethod

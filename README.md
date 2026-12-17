@@ -1,7 +1,7 @@
 # 🛡️ AegisUSB — Advanced USB Forensic Analysis & Threat Detection Tool
 
 ![Python](https://img.shields.io/badge/Python-3.8+-blue?logo=python)
-![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-green)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-green)
 ![Privileges](https://img.shields.io/badge/Requires-Admin%20%2F%20Root-orange)
 ![Security](https://img.shields.io/badge/Purpose-Authorized%20Forensics%20Only-red)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
@@ -56,6 +56,7 @@ This tool is designed to help security professionals, incident responders, and s
 - **Compound BadUSB Correlation** — Links `HID` and `Mass Storage` interfaces sharing the same hardware `ContainerID`
 - **WMI / PowerShell Integration** — Live disk detection via `Win32_DiskDrive` → `Win32_DiskPartition` → `Win32_LogicalDisk` (resolving multi-partition drive letters and `Bootable` partition flags)
 - **Linux Discovery, Mounts, & Kernel History** — Enumerates live `/sys/bus/usb/devices` (including `bInterfaceClass` classification and compound HID+Storage BadUSB detection), resolves mounted USB filesystems via `lsblk` + `/sys/block` + `/proc/mounts`, reconstructs historical plug/removal timelines from `journalctl` / `/var/log/kern.log` / `/var/log/syslog`, and correlates `~/.local/share/recently-used.xbel` file access
+- **macOS Discovery & Unified Logs (`MacOSDiscovery`)** — Enumerates `system_profiler SPUSBDataType -json`, resolves `/Volumes/*` mount points and `diskutil info -plist` metadata, and parses `log show --predicate 'subsystem == "com.apple.usb"'` historical timelines
 - **Official USB ID Database** — Resolves VID/PID via [usb.ids](http://www.linux-usb.org/usb.ids) with offline fallback, INF resource stripping, and 30+ common vendor hardcodes
 - **USB Enrichment & Recent LNK Attribution** — `_enrich_usb_info()` back-fills VID/PID/vendor data via `ParentIdPrefix`, `_add_mount_info()` maps `MountedDevices`, and `_scan_recent_lnk_artifacts()` correlates Windows `Recent\*.lnk` files referencing USB drive letters
 - **Multi-source Deduplication** — `_merge_devices()` normalizes PnP instance IDs without truncating port paths and merges registry + WMI metadata
@@ -104,7 +105,7 @@ This tool is designed to help security professionals, incident responders, and s
 
 ### 📡 Network Intelligence
 
-- **VID:PID to Interface Mapping** — Uses PowerShell `Win32_NetworkAdapter` CIM queries on Windows and `/sys/class/net/*/device` sysfs parent traversal on Linux to match hardware to OS interface names
+- **VID:PID to Interface Mapping** — Uses PowerShell `Win32_NetworkAdapter` CIM queries on Windows, `/sys/class/net/*/device` sysfs traversal on Linux, and `networksetup -listallhardwareports` on macOS to match hardware to OS interface names
 - **Bounded Packet Capture** — Scapy-based bounded PCAP on the matched interface (optional dependency)
 - **Malicious IP & DNS Tunnel Detection** — Cached AbuseIPDB reputation checks on public source/destination IPs and high-length subdomain heuristics
 
@@ -300,7 +301,8 @@ scanner/
 │   ├── deep_inspect.py    # PE/Authenticode, Office macro, and ISO container inspection
 │   ├── forensics.py       # File-level forensics, entropy, YARA, ADS, encrypted quarantine
 │   ├── offline.py         # Offline evidence directory parser (hives, EVTX, SetupAPI, disk images)
-│   ├── hid_monitor.py     # Privacy-safe HID keystroke-burst timing detector
+│   ├── hid_monitor.py     # Privacy-safe HID keystroke-burst timing detector (Win32 / evdev / Quartz)
+│   ├── macos.py           # macOS SPUSBDataType, diskutil, and unified log discovery engine
 │   ├── payload.py         # Malware/payload, UTF-16LE, LNK, and ZIP inspection
 │   ├── process.py         # Live process correlation engine (with boot-noise filter)
 │   ├── memory.py          # In-memory reflective injection (VirtualQueryEx / psutil)
@@ -315,7 +317,8 @@ scanner/
 │   └── reports.py         # PDF generation (ReportLab) + SIEM webhook forwarding
 ├── tests/
 │   ├── test_risk.py       # Unit tests for RiskEngine
-│   └── test_suite.py      # Full test suite (Risk, Pipeline, CaseManager, Forensics, BadUSB, UI)
+│   ├── test_suite.py      # Full test suite (Risk, Pipeline, CaseManager, Forensics, BadUSB, Phases 1-4)
+│   └── test_forensics_groundtruth.py # NIST CFTT-style end-to-end ground-truth validation suite
 └── main.py                # Entry point, CLI, privilege escalation, ScannerApp orchestrator
 ```
 
@@ -390,6 +393,9 @@ Place `.json` files in a directory and load with `--rules`:
 ```bash
 # Full test suite
 python -m scanner.tests.test_suite  # AegisUSB Test Suite
+
+# Ground-truth forensic validation suite
+python -m scanner.tests.test_forensics_groundtruth
 
 # Risk engine unit tests only
 python -m unittest scanner.tests.test_risk

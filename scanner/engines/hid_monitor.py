@@ -218,11 +218,87 @@ class LinuxKeystrokeMonitor:
             log.debug("Linux HID burst monitor exited: %s", e)
 
 
+class MacOSKeystrokeMonitor:
+    """Background macOS Quartz CGEventTap timing monitor (optional Quartz; no key logging)."""
+
+    def __init__(
+        self,
+        on_burst: Callable[[Dict[str, float]], None],
+        detector: Optional[KeystrokeBurstDetector] = None,
+    ):
+        self.on_burst = on_burst
+        self.detector = detector or KeystrokeBurstDetector()
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._loop_ref = None
+
+    def start(self) -> bool:
+        if platform.system() != "Darwin":
+            return False
+        try:
+            import Quartz  # noqa: F401
+        except ImportError:
+            log.debug("HID burst monitor: optional 'pyobjc-framework-Quartz' not installed on macOS.")
+            return False
+        if self._thread and self._thread.is_alive():
+            return True
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_tap, daemon=True, name="macos-hid-burst")
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._loop_ref is not None:
+            try:
+                import Quartz
+                Quartz.CFRunLoopStop(self._loop_ref)
+            except Exception:
+                pass
+
+    def _run_tap(self) -> None:
+        try:
+            import Quartz
+
+            def _tap_cb(_proxy, event_type, event, _refcon):
+                if event_type == Quartz.kCGEventKeyDown:
+                    # Strictly record timestamp only; never inspect keycode.
+                    hit = self.detector.record_timestamp(time.perf_counter())
+                    if hit:
+                        try:
+                            self.on_burst(hit)
+                        except Exception:
+                            pass
+                return event
+
+            tap = Quartz.CGEventTapCreate(
+                Quartz.kCGSessionEventTap,
+                Quartz.kCGHeadInsertEventTap,
+                Quartz.kCGEventTapOptionListenOnly,
+                Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
+                _tap_cb,
+                None,
+            )
+            if not tap:
+                log.debug("macOS HID burst monitor: Accessibility permissions required for CGEventTap.")
+                return
+            src = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+            self._loop_ref = Quartz.CFRunLoopGetCurrent()
+            Quartz.CFRunLoopAddSource(self._loop_ref, src, Quartz.kCFRunLoopCommonModes)
+            Quartz.CGEventTapEnable(tap, True)
+            Quartz.CFRunLoopRun()
+        except Exception as e:
+            log.debug("macOS HID burst monitor exited: %s", e)
+
+
 def create_keystroke_monitor(
     on_burst: Callable[[Dict[str, float]], None],
     detector: Optional[KeystrokeBurstDetector] = None,
 ):
     """Return the platform-appropriate privacy-safe keystroke-burst monitor."""
-    if platform.system() == "Windows":
+    sys_name = platform.system()
+    if sys_name == "Windows":
         return WindowsKeystrokeMonitor(on_burst=on_burst, detector=detector)
+    if sys_name == "Darwin":
+        return MacOSKeystrokeMonitor(on_burst=on_burst, detector=detector)
     return LinuxKeystrokeMonitor(on_burst=on_burst, detector=detector)
