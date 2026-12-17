@@ -15,6 +15,7 @@ import glob
 from datetime import datetime, timezone
 from typing import List, Optional, Set, Dict, Tuple, Any
 from ..core.device import USBDevice
+from .win_artifacts import WindowsArtifactParser, parse_filetime_bytes
 
 log = logging.getLogger("scanner")
 
@@ -213,6 +214,53 @@ class WindowsDiscovery:
     }
 
     _NULL_CONTAINER_ID = "{00000000-0000-0000-0000-000000000000}"
+    _DEVPROP_TIME_SUBKEY = r"Properties\{83da6326-97a6-4088-9453-a1923f573b29}"
+
+    def __init__(self):
+        self.collection_warnings: List[str] = []
+
+    def _warn(self, msg: str) -> None:
+        if msg and msg not in self.collection_warnings:
+            self.collection_warnings.append(msg)
+
+    def _read_device_property_timestamps(self, s_key, props: Dict[str, Any]) -> None:
+        """
+        Read Windows 8/10/11 PnP timestamps (0064=FirstInstall, 0066=LastArrival, 0067=LastRemoval)
+        from Properties\\{83da6326-97a6-4088-9453-a1923f573b29}. Requires SYSTEM on live hives.
+        """
+        import winreg
+        mapping = {
+            "0064": "reg_first_install",
+            "0066": "reg_last_arrival",
+            "0067": "reg_last_removal",
+        }
+        try:
+            with winreg.OpenKey(s_key, self._DEVPROP_TIME_SUBKEY) as p_key:
+                for sub_id, prop_key in mapping.items():
+                    try:
+                        with winreg.OpenKey(p_key, sub_id) as val_key:
+                            raw_val, _ = winreg.QueryValueEx(val_key, "")
+                            if isinstance(raw_val, bytes):
+                                dt = parse_filetime_bytes(raw_val)
+                                if dt:
+                                    props[prop_key] = dt
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        self._warn(
+                            "ACCESS_DENIED: Registry Properties\\{83da6326-...} requires SYSTEM "
+                            "privileges for 0064/0066/0067 arrival/removal dates."
+                        )
+                        return
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            self._warn(
+                "ACCESS_DENIED: Registry Properties\\{83da6326-...} requires SYSTEM "
+                "privileges for 0064/0066/0067 arrival/removal dates."
+            )
+        except Exception as e:
+            log.debug("Device property timestamp read skipped: %s", e)
 
     @staticmethod
     def _clean_serial(raw_serial: str) -> str:
@@ -249,9 +297,10 @@ class WindowsDiscovery:
         """
         Orchestrate a comprehensive USB hardware scan on Windows.
 
-        Merges results from hardware storage, generic USB stacks, HID stacks,
-        and WMI for the most accurate forensic picture.
+        Merges Registry, WMI, setupapi.dev.log, Windows Event Logs, and
+        Recent LNK artifacts for an authentic forensic picture.
         """
+        self.collection_warnings = []
         devices: List[USBDevice] = []
         try:
             import winreg
@@ -263,8 +312,11 @@ class WindowsDiscovery:
                 self._enrich_usb_info(reg, devices)
                 self._add_mount_info(reg, devices)
                 self._add_timestamps(devices)
+        except PermissionError:
+            self._warn("ACCESS_DENIED: HKLM Registry enumeration requires Administrator privileges.")
         except Exception as e:
             log.warning("Windows scan limited: %s", e)
+            self._warn(f"REGISTRY_LIMITED: {e}")
 
         wmi_devices = self._scan_with_wmi()
         all_devices = devices + wmi_devices
@@ -278,6 +330,11 @@ class WindowsDiscovery:
             if not d.device_type and d.device_class:
                 d.device_type = self._infer_device_type(d.device_class)
         self._scan_recent_lnk_artifacts(merged)
+
+        artifact_parser = WindowsArtifactParser()
+        artifact_parser.enrich_devices(merged)
+        for w in artifact_parser.collection_warnings:
+            self._warn(w)
         return merged
 
     def _scan_hid(self, reg) -> List[USBDevice]:
@@ -304,6 +361,7 @@ class WindowsDiscovery:
                                 props: Dict[str, Any] = {}
                                 if container_id not in ("unknown", "", self._NULL_CONTAINER_ID):
                                     props["container_id"] = container_id
+                                self._read_device_property_timestamps(s_key, props)
                                 devices.append(USBDevice(
                                     vendor_id=self._parse_pnp(vid_pid, "VID"),
                                     product_id=self._parse_pnp(vid_pid, "PID"),
@@ -359,6 +417,7 @@ class WindowsDiscovery:
                                     props["parent_id_prefix"] = parent_prefix
                                 if container_id not in ("unknown", "", self._NULL_CONTAINER_ID):
                                     props["container_id"] = container_id
+                                self._read_device_property_timestamps(s_key, props)
                                 devices.append(USBDevice(
                                     vendor_id=self._parse_pnp(vid_pid, "VID"),
                                     product_id=self._parse_pnp(vid_pid, "PID"),
@@ -396,6 +455,7 @@ class WindowsDiscovery:
                                 props: Dict[str, Any] = {}
                                 if container_id not in ("unknown", "", self._NULL_CONTAINER_ID):
                                     props["container_id"] = container_id
+                                self._read_device_property_timestamps(s_key, props)
                                 devices.append(USBDevice(
                                     vendor_id="0000",
                                     product_id="0000",

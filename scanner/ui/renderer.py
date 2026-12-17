@@ -150,12 +150,17 @@ class Renderer:
         # Timeline
         tl = (device.properties or {}).get("timeline", [])
         if tl:
+            display_tl = tl if len(tl) <= 8 else ([tl[0]] + tl[-7:])
             out.append(_div(f"{_C_ACCENT}  Timeline  {_R}", W))
-            for i, evt in enumerate(tl):
-                ts = evt.get("timestamp", "?"); ev = evt.get("event", "?")
+            for i, evt in enumerate(display_tl):
+                ts = str(evt.get("timestamp", "?"))
+                ev = str(evt.get("event", "?"))
                 ec = _C_FIRST if "FIRST" in ev else _C_LAST if "LAST" in ev else _C_FGL
-                pfx = "┌─" if i == 0 and len(tl) > 1 else \
-                      "└─" if i == len(tl)-1 else "├─"
+                pfx = "┌─" if i == 0 and len(display_tl) > 1 else \
+                      "└─" if i == len(display_tl)-1 else "├─"
+                max_ev = max(10, W - len(ts) - 12)
+                if len(ev) > max_ev:
+                    ev = ev[:max_ev - 1] + "…"
                 inner = _rp(
                     f"  {_C_DIM}{pfx}{_R}  {_C_TS}{ts}{_R}  "
                     f"{_C_DIM}│{_R}  {ec}{ev}{_R}", W)
@@ -348,6 +353,16 @@ class Renderer:
                 f'<p><span class="label">Evidence SHA-256:</span> <code>{esc(str(d.evidence_hash))}</code></p>'
                 if d.evidence_hash else ""
             )
+            conf_score = (d.properties or {}).get("confidence_score")
+            conf_row = (
+                f'<p><span class="label">Confidence:</span> {esc(str(conf_score))}/100</p>'
+                if conf_score is not None else ""
+            )
+            users_list = (d.properties or {}).get("users") or []
+            users_row = (
+                f'<p><span class="label">Users:</span> {esc(", ".join(str(u) for u in users_list))}</p>'
+                if users_list else ""
+            )
             html.append(f"""
     <div class="device-card {esc(risk)}">
         <h2>{esc(d.friendly_name or 'Unknown Device')} <span style="float:right; font-size: 0.6em; color: #bdc3c7;">{esc(risk.upper())} RISK</span></h2>
@@ -355,8 +370,21 @@ class Renderer:
         <p><span class="label">VID / PID:</span> {esc(str(d.vendor_id))} / {esc(str(d.product_id))}</p>
         <p><span class="label">Manufacturer:</span> {esc(d.vendor_name or 'N/A')}</p>
         <p><span class="label">Device Class:</span> {esc(d.device_class or 'N/A')}</p>
+        <p><span class="label">Size:</span> {esc(d.size or 'Unknown')}</p>
+        {users_row}
+        {conf_row}
         {ev_hash_row}
 """)
+            tl = (d.properties or {}).get("timeline") or []
+            if tl:
+                html.append("<h3>Forensic Timeline</h3><table><tr><th>Timestamp</th><th>Event</th><th>Source</th></tr>")
+                for evt in tl[:20]:
+                    html.append(
+                        f'<tr><td>{esc(str(evt.get("timestamp_utc") or evt.get("timestamp", "?")))}</td>'
+                        f'<td>{esc(str(evt.get("event", "?")))}</td>'
+                        f'<td>{esc(str(evt.get("source", "")))}</td></tr>'
+                    )
+                html.append("</table>")
             if d.anomaly_alerts or d.rule_matches or mem_alerts or net_alerts or d.payload_alerts:
                 html.append("<h3>Security Alerts</h3>")
                 for a in d.anomaly_alerts:

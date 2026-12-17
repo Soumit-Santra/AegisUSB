@@ -49,7 +49,8 @@ This tool is designed to help security professionals, incident responders, and s
 
 ### 🖥️ Device Discovery & Identification
 
-- **Windows Registry Scanning** — USBSTOR, USB, and HID branches for historic + live enumeration, with `LastWrite` FILETIME timestamp recovery
+- **Windows Registry & Property Timestamps** — Scans USBSTOR, USB, and HID branches (with `LastWrite` FILETIME and `Properties\{83da6326-...}` `0064`/`0066`/`0067` first-install/arrival/removal timestamps when permitted)
+- **SetupAPI & Event Log Correlation** — Parses `C:\Windows\INF\setupapi.dev*.log`, `DriverFrameworks-UserMode/Operational` (`2003–2010`, `2100–2102`), `Partition/Diagnostic` (`1006` for offline disk capacity & MBR/GPT layout), and `Security` (`6416` user recognition, `4663` write telemetry) into a multi-source timeline & confidence score
 - **Service-Aware Device Classification** — Distinguishes `HID Device`, `USB Hub`, `USB Composite`, `Mass Storage`, and programmable `Microcontroller` VIDs (`239a`, `2e8a`, `2341`, `1b4f`, `16c0`, `303a`, `1a86`, `04d9`, `10c4`, `0403`, `03eb`)
 - **Compound BadUSB Correlation** — Links `HID` and `Mass Storage` interfaces sharing the same hardware `ContainerID`
 - **WMI / PowerShell Integration** — Live disk detection via `Win32_DiskDrive` → `Win32_DiskPartition` → `Win32_LogicalDisk` (resolving multi-partition drive letters and `Bootable` partition flags)
@@ -298,6 +299,7 @@ scanner/
 │   ├── process.py         # Live process correlation engine (with boot-noise filter)
 │   ├── memory.py          # In-memory reflective injection (VirtualQueryEx / psutil)
 │   ├── network.py         # USB network adapter packet capture & DNS analysis
+│   ├── win_artifacts.py   # Windows SetupAPI, EVTX (DriverFrameworks/Partition/Security), & timeline/confidence builder
 │   └── id_lookup.py       # USB vendor/product ID resolution (usb.ids + hardcodes)
 ├── rules/
 │   └── engine.py          # Threat rule engine (13 built-ins + custom JSON rules)

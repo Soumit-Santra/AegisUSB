@@ -169,6 +169,8 @@ class ScannerApp:
         )
         try:
             devices = self.discovery.scan()
+            for warn in getattr(self.discovery, "collection_warnings", []):
+                self.manifest.add_warning(warn)
             if getattr(self.args, "read_only_check", False):
                 for warn in check_read_only_volumes(devices):
                     self.manifest.add_warning(warn)

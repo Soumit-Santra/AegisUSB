@@ -84,13 +84,18 @@ class ReportGenerator:
                     )
                 )
 
+                conf_score = (d.properties or {}).get("confidence_score")
+                users_list = (d.properties or {}).get("users") or []
                 data = [
                     ["Property", "Value"],
                     ["Serial Number", d.serial_number or "N/A"],
                     ["VID / PID", f"{d.vendor_id} / {d.product_id}"],
                     ["Manufacturer", d.vendor_name or "Unknown"],
                     ["Device Class", d.device_class or "Unknown"],
+                    ["Size", d.size or "Unknown"],
                     ["Drive Letter", d.drive_letter or "N/A"],
+                    ["Users", ", ".join(str(u) for u in users_list) if users_list else "N/A"],
+                    ["Confidence Score", f"{conf_score}/100" if conf_score is not None else "N/A"],
                     ["Evidence SHA-256", d.evidence_hash or "N/A"],
                 ]
                 t = Table(data, colWidths=[120, 300])

@@ -33,6 +33,7 @@ from scanner.engines.hid_monitor import KeystrokeBurstDetector
 from scanner.engines.id_lookup import USBIDLookup
 from scanner.engines.network import NetworkIntelEngine
 from scanner.engines.payload import PayloadDetector
+from scanner.engines.win_artifacts import WindowsArtifactParser, parse_filetime_bytes
 from scanner.rules.engine import ThreatRuleEngine
 from scanner.ui.renderer import Renderer
 
@@ -730,6 +731,112 @@ class TestPhase1EvidenceIntegrity(unittest.TestCase):
         self.assertIn("lead_dfir", html)
         self.assertIn("ab" * 32, html)
         self.assertIn("WRITE_RISK", html)
+
+
+# 11. PHASE 2 WINDOWS ARTIFACT PARSERS (SETUPAPI / EVTX / PROPERTIES / TIMELINE)
+
+class TestPhase2WindowsArtifacts(unittest.TestCase):
+
+    def test_parse_filetime_bytes_and_setupapi_lines(self):
+        import struct
+        # 2026-01-01T00:00:00Z in Windows FILETIME: (1767225600 + 11644473600) * 10_000_000
+        ft = (1767225600 + 11644473600) * 10_000_000
+        dt = parse_filetime_bytes(struct.pack("<Q", ft))
+        self.assertIsNotNone(dt)
+        self.assertEqual(dt.year, 2026)
+
+        parser = WindowsArtifactParser()
+        lines = [
+            ">>>  [Device Install (Hardware initiated) - USB\\VID_0951&PID_1665\\60A44C41]",
+            ">>>  Section start 2026/12/10 09:15:30.123",
+            "     cmd: C:\\WINDOWS\\system32\\rundll32.exe",
+            "<<<  [Exit status: SUCCESS]",
+        ]
+        recs = parser.parse_setupapi_lines(lines)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["vid"], "0951")
+        self.assertEqual(recs[0]["pid"], "1665")
+        self.assertEqual(recs[0]["serial"], "60A44C41")
+
+    def test_evtx_xml_parsers_and_multi_source_timeline_confidence(self):
+        parser = WindowsArtifactParser()
+        df_xml = """<Events>
+          <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+            <System><EventID>2003</EventID><TimeCreated SystemTime="2026-12-13T10:00:00.000Z"/></System>
+            <UserData><UMDFHostAdd><InstanceId>USB\\VID_0951&amp;PID_1665\\60A44C41</InstanceId></UMDFHostAdd></UserData>
+          </Event>
+          <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+            <System><EventID>2100</EventID><TimeCreated SystemTime="2026-12-13T10:30:00.000Z"/></System>
+            <UserData><UMDFHostRemove><InstanceId>USB\\VID_0951&amp;PID_1665\\60A44C41</InstanceId></UMDFHostRemove></UserData>
+          </Event>
+        </Events>"""
+        part_xml = """<Events>
+          <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+            <System><EventID>1006</EventID><TimeCreated SystemTime="2026-12-13T10:00:02.000Z"/></System>
+            <EventData>
+              <Data Name="SerialNumber">60A44C41</Data>
+              <Data Name="Capacity">32212254720</Data>
+              <Data Name="PartitionStyle">1</Data>
+              <Data Name="Model">DataTraveler 2.0</Data>
+            </EventData>
+          </Event>
+        </Events>"""
+        sec_xml = """<Events>
+          <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+            <System><EventID>6416</EventID><TimeCreated SystemTime="2026-12-13T10:00:01.000Z"/></System>
+            <EventData>
+              <Data Name="SubjectDomainName">WORKGROUP</Data>
+              <Data Name="SubjectUserName">soumit</Data>
+              <Data Name="DeviceId">USB\\VID_0951&amp;PID_1665\\60A44C41</Data>
+            </EventData>
+          </Event>
+          <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+            <System><EventID>4663</EventID><TimeCreated SystemTime="2026-12-13T10:05:00.000Z"/></System>
+            <EventData>
+              <Data Name="SubjectDomainName">WORKGROUP</Data>
+              <Data Name="SubjectUserName">soumit</Data>
+              <Data Name="ObjectName">E:\\secrets.docx</Data>
+              <Data Name="AccessMask">0x2</Data>
+            </EventData>
+          </Event>
+        </Events>"""
+
+        df_recs = parser.parse_driver_frameworks_xml(df_xml)
+        part_recs = parser.parse_partition_diagnostic_xml(part_xml)
+        sec_recogs, sec_writes = parser.parse_security_events_xml(sec_xml)
+        setup_recs = parser.parse_setupapi_lines([
+            ">>>  [Device Install (Hardware initiated) - USB\\VID_0951&PID_1665\\60A44C41]",
+            ">>>  Section start 2026/12/10 08:00:00.000",
+        ])
+
+        d = _make_device(
+            vendor_id="0951",
+            product_id="1665",
+            serial_number="60A44C41",
+            friendly_name="Kingston DataTraveler 2.0",
+            drive_letter="E:",
+        )
+        parser.enrich_devices(
+            [d],
+            setupapi_records=setup_recs,
+            df_records=df_recs,
+            part_records=part_recs,
+            sec_recognitions=sec_recogs,
+            sec_writes=sec_writes,
+            query_live_logs=False,
+        )
+
+        self.assertEqual(d.size, "30.0 GB")
+        self.assertEqual(d.properties.get("partition_style"), "GPT")
+        self.assertIsNotNone(d.first_connect)
+        self.assertIsNotNone(d.last_removed)
+        self.assertIn("WORKGROUP\\soumit", d.properties.get("users", []))
+        self.assertTrue(any("SECURITY_4663" in a for a in d.properties.get("exfiltration_alerts", [])))
+        self.assertEqual(d.properties.get("confidence_score"), 100)
+        tl_events = [e["event"] for e in d.properties.get("timeline", [])]
+        self.assertTrue(any("FIRST_INSTALL (setupapi)" in e for e in tl_events))
+        self.assertTrue(any("ARRIVAL (evtx 2003)" in e for e in tl_events))
+        self.assertTrue(any("REMOVAL (evtx 2100)" in e for e in tl_events))
 
 
 if __name__ == "__main__":
