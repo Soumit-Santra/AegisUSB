@@ -26,6 +26,15 @@ reportlab
 # Jump List OLE parsing (Optional)
 olefile
 
+# Phase 4 Deep Forensics & Offline Evidence Parsing (Optional)
+pyzipper
+pefile
+oletools
+pycdlib
+regipy
+python-evtx
+pytsk3
+
 # External Intel (IP Reputation)
 requests
 

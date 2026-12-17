@@ -84,7 +84,9 @@ This tool is designed to help security professionals, incident responders, and s
 - **NTFS `Zone.Identifier` ADS** — Reads Mark-of-the-Web Alternate Data Streams on Windows when present
 - **YARA Rule Scanning** — Custom signature-based malware detection; gracefully disabled if rules fail to load
 - **VirusTotal Hash Lookup** — Optional cloud reputation check on every file's SHA-256 via the intel service
-- **Automatic Quarantine** — Suspicious files copied to `quarantine/YYYYMMDD/<sha256>` with `.meta.json` sidecar records
+- **PE, Macro, & ISO Deep Inspection** — Inspects PE binaries (compile timestamp, `imphash`, suspicious imports, Windows Authenticode `WinVerifyTrust` verification), Office VBA macros (`.docm`/`.xlsm`), and `.iso`/`.img` payloads (`deep_inspect.py`)
+- **Offline Evidence Mode (`--offline`)** — Analyzes acquired triage directories (`setupapi.dev*.log`, `SYSTEM`/`SOFTWARE`/`NTUSER.DAT` hives via `regipy`, `.evtx` via `python-evtx`, `Recent` `.lnk`/Jump Lists, and raw/`.E01` disk images via `pytsk3`) without touching a live suspect OS or requiring admin privileges
+- **Protected Quarantine** — Archives quarantined malware into AES-256 encrypted `.zip` containers (password `infected` via `pyzipper`) or inert `.quar` copies with `.meta.json` sidecars inside `--case-dir`
 - **Path Traversal Protection** — `os.path.commonpath()` guard blocks directory escape attacks before every file inspection
 - **Concurrent Scanning** — `ThreadPoolExecutor` with 4 workers and a 30-second timeout for high-throughput device scanning
 
@@ -225,6 +227,7 @@ options:
   --case-id CASE_ID     Explicit forensic Case ID (auto-generated UTC ID if omitted)
   --examiner EXAMINER   Examiner name recorded in Chain-of-Custody metadata
   --read-only-check     Warn if mounted target USB volumes are writable
+  --offline EVIDENCE_DIR Analyze offline hives, EVTX, SetupAPI logs, and disk images
 ```
 
 ### Example Workflows
@@ -294,7 +297,9 @@ scanner/
 │   └── custody.py         # Chain-of-Custody manifest, SHA-256 & read-only checks
 ├── engines/
 │   ├── baseline.py        # Behavioral anomaly detection + Windows/Linux discovery
-│   ├── forensics.py       # File-level forensics, entropy, YARA, ADS, quarantine
+│   ├── deep_inspect.py    # PE/Authenticode, Office macro, and ISO container inspection
+│   ├── forensics.py       # File-level forensics, entropy, YARA, ADS, encrypted quarantine
+│   ├── offline.py         # Offline evidence directory parser (hives, EVTX, SetupAPI, disk images)
 │   ├── hid_monitor.py     # Privacy-safe HID keystroke-burst timing detector
 │   ├── payload.py         # Malware/payload, UTF-16LE, LNK, and ZIP inspection
 │   ├── process.py         # Live process correlation engine (with boot-noise filter)

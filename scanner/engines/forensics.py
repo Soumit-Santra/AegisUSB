@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import List, Dict, Optional, Tuple, Any
 from concurrent.futures import ThreadPoolExecutor
 from ..core.device import USBDevice
+from .deep_inspect import analyze_pe_file, inspect_iso_container, inspect_office_macros
 
 log = logging.getLogger("scanner")
 
@@ -212,6 +213,11 @@ class FileForensics:
                     except OSError:
                         pass
 
+                # Deep PE, Macro, and ISO container inspection
+                pe_info = analyze_pe_file(fpath) if "PE executable" in magic_hits or ext in (".exe", ".dll", ".scr") else None
+                macro_hits = inspect_office_macros(fpath)
+                iso_hits = inspect_iso_container(fpath)
+
                 suspicious = (
                     ext in self.SUSPICIOUS_EXTENSIONS
                     or fname.lower() in self.AUTORUN_NAMES
@@ -221,6 +227,9 @@ class FileForensics:
                     or is_hidden
                     or bool(intel_report)
                     or bool(magic_hits)
+                    or bool(macro_hits)
+                    or bool(iso_hits)
+                    or bool(pe_info and pe_info.get("suspicious_imports"))
                 )
 
                 return {
@@ -235,6 +244,9 @@ class FileForensics:
                     "suspicious": suspicious,
                     "yara_hits": yara_hits,
                     "magic_hits": magic_hits,
+                    "macro_hits": macro_hits,
+                    "iso_hits": iso_hits,
+                    "pe_info": pe_info,
                     "entropy": round(entropy, 2),
                     "double_extension": double_ext,
                     "is_hidden": is_hidden,
@@ -259,33 +271,63 @@ class FileForensics:
         device.file_forensics = records
 
     def _quarantine_artifact(self, record: Dict):
-        """Securely preserve evidence into a quarantine zone."""
+        """
+        Securely preserve evidence into a non-executable quarantine container.
+        Uses AES-256 encrypted ZIP (password 'infected') when pyzipper is installed,
+        or falls back to an inert .quar copy alongside a .meta.json sidecar.
+        """
         sha256 = record.get("sha256")
         if not sha256:
             return
         base_q = self.quarantine_dir or os.path.join(os.getcwd(), "quarantine")
         q_root = os.path.join(base_q, datetime.now(timezone.utc).strftime("%Y%m%d"))
         try:
+            import json
             os.makedirs(q_root, exist_ok=True)
-            dest = os.path.join(q_root, sha256)
-            if not os.path.exists(dest):
+            encrypted_aes = False
+            dest = os.path.join(q_root, f"{sha256}.quar")
+
+            try:
+                import pyzipper
+                zip_dest = os.path.join(q_root, f"{sha256}.zip")
+                if not os.path.exists(zip_dest):
+                    with pyzipper.AESZipFile(
+                        zip_dest,
+                        "w",
+                        compression=pyzipper.ZIP_DEFLATED,
+                        encryption=pyzipper.WZ_AES,
+                    ) as zf:
+                        zf.setpassword(b"infected")
+                        zf.write(record["path"], arcname=record["filename"])
+                dest = zip_dest
+                encrypted_aes = True
+            except ImportError:
                 import shutil
-                import json
-                shutil.copy2(record["path"], dest)
-                with open(dest + ".meta.json", "w", encoding="utf-8") as f:
+                if not os.path.exists(dest):
+                    shutil.copy2(record["path"], dest)
+
+            meta_path = dest + ".meta.json"
+            if not os.path.exists(meta_path):
+                with open(meta_path, "w", encoding="utf-8") as f:
                     json.dump({
                         "original_path": record["path"],
+                        "original_filename": record["filename"],
                         "sha256": sha256,
+                        "encrypted_aes256": encrypted_aes,
+                        "archive_password_hint": "infected" if encrypted_aes else None,
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                         "reason": (
                             f"Suspicious extension {record['extension']} or "
-                            f"entropy {record.get('entropy')} or Magic/YARA hit"
+                            f"entropy {record.get('entropy')} or Magic/YARA/Macro/ISO hit"
                         ),
                         "yara_hits": record.get("yara_hits", []),
+                        "macro_hits": record.get("macro_hits", []),
+                        "iso_hits": record.get("iso_hits", []),
+                        "pe_info": record.get("pe_info"),
                         "entropy": record.get("entropy"),
                         "double_extension": record.get("double_extension"),
                     }, f, indent=2)
-                log.info("Forensic artifact quarantined: %s", record["filename"])
+                log.info("Forensic artifact quarantined (%s): %s", "AES-ZIP" if encrypted_aes else "inert", record["filename"])
             record["quarantine_path"] = dest
         except Exception as e:
             log.debug("Quarantine failed for %s: %s", record["filename"], e)

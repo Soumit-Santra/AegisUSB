@@ -11,6 +11,7 @@ import logging
 import zipfile
 from typing import List, Dict, Tuple
 from ..core.device import USBDevice
+from .deep_inspect import inspect_iso_container, inspect_office_macros
 
 log = logging.getLogger("scanner")
 
@@ -175,6 +176,10 @@ class PayloadDetector:
                             hits.extend(self._inspect_lnk(fpath, raw))
                         elif ext in self.ARCHIVE_EXTENSIONS:
                             hits.extend(self._inspect_zip(fpath))
+                        elif ext in {".docm", ".xlsm", ".pptm", ".dotm", ".doc", ".xls", ".ppt"}:
+                            hits.extend(inspect_office_macros(fpath))
+                        elif ext in {".iso", ".img"}:
+                            hits.extend(inspect_iso_container(fpath))
                     except Exception as e:
                         log.debug("Payload Detector: Failed to scan %s: %s", fpath, e)
                     if hits:

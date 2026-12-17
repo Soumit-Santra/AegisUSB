@@ -44,6 +44,7 @@ from scanner.engines.hid_monitor import create_keystroke_monitor
 from scanner.engines.id_lookup import USBIDLookup
 from scanner.engines.memory import MemoryForensicsEngine
 from scanner.engines.network import NetworkIntelEngine
+from scanner.engines.offline import OfflineEvidenceDiscovery
 from scanner.engines.payload import PayloadDetector
 from scanner.engines.process import ProcessCorrelator
 from scanner.rules.engine import ThreatRuleEngine
@@ -140,7 +141,9 @@ class ScannerApp:
         baseline_file = os.path.join(self.case_dir, "baseline.json") if self.case_dir else None
         quarantine_dir = os.path.join(self.case_dir, "quarantine") if self.case_dir else None
         db_path = os.path.join(self.case_dir, ".aegisusb_case.db") if self.case_dir else None
+        offline_dir = getattr(args, "offline", None)
 
+        EngineRegistry._engines.clear()
         # Dependency Injection: Register Engines
         EngineRegistry.register("baseline", BehavioralBaseline(json_file=baseline_file))
         EngineRegistry.register("forensics", FileForensics(
@@ -149,14 +152,18 @@ class ScannerApp:
             quarantine_dir=quarantine_dir,
         ))
         EngineRegistry.register("payload", PayloadDetector())
-        EngineRegistry.register("process", ProcessCorrelator())
-        EngineRegistry.register("network", NetworkIntelEngine(intel_service=self.intel))
-        EngineRegistry.register("memory", MemoryForensicsEngine())
+        if not offline_dir:
+            EngineRegistry.register("process", ProcessCorrelator())
+            EngineRegistry.register("network", NetworkIntelEngine(intel_service=self.intel))
+            EngineRegistry.register("memory", MemoryForensicsEngine())
         EngineRegistry.register("rules", self.threat_engine)
 
         self.id_lookup = USBIDLookup()
         self.case_manager = CaseManager(db_path=db_path)
-        self.discovery = WindowsDiscovery() if platform.system() == "Windows" else LinuxDiscovery()
+        if offline_dir:
+            self.discovery = OfflineEvidenceDiscovery(offline_dir)
+        else:
+            self.discovery = WindowsDiscovery() if platform.system() == "Windows" else LinuxDiscovery()
 
         self.pipeline = ScanPipeline(EngineRegistry.get_all())
 
@@ -340,12 +347,14 @@ def main():
     parser.add_argument("--case-id", help="Explicit forensic Case ID (auto-generated UTC ID if omitted)")
     parser.add_argument("--examiner", help="Examiner name recorded in Chain-of-Custody metadata")
     parser.add_argument("--read-only-check", action="store_true", help="Warn if mounted target USB volumes are writable")
+    parser.add_argument("--offline", metavar="EVIDENCE_DIR", help="Analyze offline hives, EVTX, SetupAPI logs, and disk images")
 
     args = parser.parse_args()
     setup_logging(verbose=args.verbose)
 
-    # Security Boundary
-    check_privileges()
+    # Security Boundary (skip elevation when analyzing acquired offline evidence)
+    if not args.offline:
+        check_privileges()
 
     # Load environment variables from .env file
     load_dotenv()

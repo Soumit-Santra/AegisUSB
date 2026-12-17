@@ -28,10 +28,12 @@ from scanner.core.risk import RiskEngine
 from scanner.core.pipeline import ScanPipeline
 from scanner.core.case_manager import CaseManager
 from scanner.engines.baseline import BehavioralBaseline, WindowsDiscovery, LinuxDiscovery
+from scanner.engines.deep_inspect import analyze_pe_file, inspect_iso_container, inspect_office_macros
 from scanner.engines.forensics import FileForensics
 from scanner.engines.hid_monitor import KeystrokeBurstDetector
 from scanner.engines.id_lookup import USBIDLookup
 from scanner.engines.network import NetworkIntelEngine
+from scanner.engines.offline import OfflineEvidenceDiscovery
 from scanner.engines.payload import PayloadDetector
 from scanner.engines.win_artifacts import WindowsArtifactParser, parse_filetime_bytes
 from scanner.engines.win_user_artifacts import WindowsUserArtifactAnalyzer, parse_lnk_binary
@@ -967,6 +969,90 @@ class TestPhase3UserAndPostRemovalArtifacts(unittest.TestCase):
         self.assertIn("Mass File Exfiltration", names)
         self.assertIn("Exfiltration with Known User", names)
         self.assertEqual(RiskEngine.assess_risk(d), "Critical")
+
+
+# 13. PHASE 4 DEEP BINARY INSPECTION, QUARANTINE, & OFFLINE MODE TESTS
+
+class TestPhase4DeepForensicsAndOffline(unittest.TestCase):
+
+    def test_pe_header_analysis_extracts_compile_time(self):
+        import struct
+        with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as tf:
+            # DOS header pointing e_lfanew=0x40 -> PE\0\0 + COFF (TimeDateStamp=1700000000) + OptionalHeader (PE32)
+            dos = bytearray(0x40)
+            dos[0:2] = b"MZ"
+            struct.pack_into("<I", dos, 0x3C, 0x40)
+            coff = b"PE\x00\x00" + struct.pack("<HHIIIHH", 0x014C, 1, 1700000000, 0, 0, 0xE0, 0x0102)
+            opt = bytearray(0xE0)
+            struct.pack_into("<H", opt, 0, 0x10B)  # PE32
+            struct.pack_into("<II", opt, 96 + 32, 0x2000, 128)  # Security directory present
+            tf.write(bytes(dos) + coff + bytes(opt))
+            pe_path = tf.name
+        try:
+            info = analyze_pe_file(pe_path)
+            self.assertIsNotNone(info)
+            self.assertTrue(info["has_cert_table"])
+            self.assertTrue(info["compile_time_utc"].startswith("2023-11-14"))
+        finally:
+            os.unlink(pe_path)
+
+    def test_office_macro_and_iso_detection_plus_quarantine(self):
+        import json
+        import zipfile
+        with tempfile.TemporaryDirectory() as usb_dir, tempfile.TemporaryDirectory() as q_dir:
+            docm_path = os.path.join(usb_dir, "invoice.docm")
+            with zipfile.ZipFile(docm_path, "w") as zf:
+                zf.writestr("word/vbaProject.bin", b"\x00AutoOpen\x00WScript.Shell\x00")
+
+            iso_path = os.path.join(usb_dir, "update.iso")
+            with open(iso_path, "wb") as f:
+                f.write(b"\x00" * 32768 + b"CD001\x01payload.exe;1")
+
+            self.assertTrue(any("vba" in h.lower() for h in inspect_office_macros(docm_path)))
+            self.assertTrue(any(".exe" in h.lower() for h in inspect_iso_container(iso_path)))
+
+            d = _make_device(device_class="Mass Storage", device_type="Storage", drive_letter=usb_dir)
+            pd = PayloadDetector()
+            pd.process(d)
+            self.assertTrue(any("invoice.docm" in str(a) for a in d.payload_alerts))
+            self.assertTrue(any("update.iso" in str(a) for a in d.payload_alerts))
+
+            ff = FileForensics(quarantine_dir=q_dir)
+            ff.process(d)
+            self.assertEqual(len(d.file_forensics), 2)
+            for rec in d.file_forensics:
+                self.assertTrue(rec["suspicious"])
+                qp = rec.get("quarantine_path")
+                self.assertTrue(qp and os.path.exists(qp))
+                with open(qp + ".meta.json", encoding="utf-8") as mf:
+                    meta = json.load(mf)
+                self.assertEqual(meta["sha256"], rec["sha256"])
+
+    def test_offline_evidence_discovery_setupapi_and_recent_lnk(self):
+        with tempfile.TemporaryDirectory() as ev_dir:
+            inf_dir = os.path.join(ev_dir, "Windows", "INF")
+            recent_dir = os.path.join(ev_dir, "Users", "alice", "AppData", "Roaming", "Microsoft", "Windows", "Recent")
+            os.makedirs(inf_dir)
+            os.makedirs(recent_dir)
+
+            with open(os.path.join(inf_dir, "setupapi.dev.log"), "w", encoding="utf-8") as f:
+                f.write(
+                    ">>>  [Device Install (Hardware initiated) - USB\\VID_0781&PID_5583\\OFFLINE001]\n"
+                    ">>>  Section start 2026/12/01 11:00:00.000\n"
+                )
+            # Create a dummy .evtx file to verify graceful warning when python-evtx isn't installed
+            with open(os.path.join(ev_dir, "Security.evtx"), "wb") as f:
+                f.write(b"ElfFile\x00")
+            with open(os.path.join(recent_dir, "exfil.lnk"), "wb") as f:
+                f.write(_build_test_lnk("E:\\exfil\\dump.zip", volume_serial=0x11223344))
+
+            disc = OfflineEvidenceDiscovery(ev_dir)
+            devs = disc.scan()
+            self.assertEqual(len(devs), 1)
+            self.assertEqual(devs[0].vendor_id, "0781")
+            self.assertEqual(devs[0].serial_number, "OFFLINE001")
+            self.assertIsNotNone(devs[0].first_connect)
+            self.assertTrue(any("FIRST_INSTALL (setupapi)" in e["event"] for e in devs[0].properties.get("timeline", [])))
 
 
 if __name__ == "__main__":
