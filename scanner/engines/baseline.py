@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import List, Optional, Set, Dict, Tuple, Any
 from ..core.device import USBDevice
 from .win_artifacts import WindowsArtifactParser, parse_filetime_bytes
+from .win_user_artifacts import WindowsUserArtifactAnalyzer
 
 log = logging.getLogger("scanner")
 
@@ -329,7 +330,10 @@ class WindowsDiscovery:
                     d.device_type = "Microcontroller"
             if not d.device_type and d.device_class:
                 d.device_type = self._infer_device_type(d.device_class)
-        self._scan_recent_lnk_artifacts(merged)
+        user_analyzer = WindowsUserArtifactAnalyzer()
+        user_analyzer.enrich_devices(merged)
+        for w in user_analyzer.collection_warnings:
+            self._warn(w)
 
         artifact_parser = WindowsArtifactParser()
         artifact_parser.enrich_devices(merged)

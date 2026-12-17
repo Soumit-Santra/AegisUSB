@@ -34,6 +34,7 @@ from scanner.engines.id_lookup import USBIDLookup
 from scanner.engines.network import NetworkIntelEngine
 from scanner.engines.payload import PayloadDetector
 from scanner.engines.win_artifacts import WindowsArtifactParser, parse_filetime_bytes
+from scanner.engines.win_user_artifacts import WindowsUserArtifactAnalyzer, parse_lnk_binary
 from scanner.rules.engine import ThreatRuleEngine
 from scanner.ui.renderer import Renderer
 
@@ -837,6 +838,135 @@ class TestPhase2WindowsArtifacts(unittest.TestCase):
         self.assertTrue(any("FIRST_INSTALL (setupapi)" in e for e in tl_events))
         self.assertTrue(any("ARRIVAL (evtx 2003)" in e for e in tl_events))
         self.assertTrue(any("REMOVAL (evtx 2100)" in e for e in tl_events))
+
+
+# 12. PHASE 3 USER ATTRIBUTION & POST-REMOVAL ARTIFACT TESTS
+
+def _build_test_lnk(local_path: str, volume_serial: int = 0xDEADBEEF, label: str = "PENDRIVE",
+                    arguments: str = "", machine_id: str = "LAB-PC01") -> bytes:
+    """Construct a minimal valid [MS-SHLLINK] binary payload for unit testing."""
+    import struct
+    clsid = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+    flags = 0x02  # HasLinkInfo
+    if arguments:
+        flags |= 0x20  # HasArguments
+    header = struct.pack("<I", 0x4C) + clsid + struct.pack("<I", flags) + (b"\x00" * 52)
+
+    # VolumeID (DriveType = 2 = DRIVE_REMOVABLE)
+    lbl_bytes = label.encode("latin-1") + b"\x00"
+    vol_id_hdr_size = 16
+    vol_id = struct.pack("<IIII", vol_id_hdr_size + len(lbl_bytes), 2, volume_serial, vol_id_hdr_size) + lbl_bytes
+
+    # LinkInfo
+    li_hdr_size = 28
+    vol_id_off = li_hdr_size
+    base_path_bytes = local_path.encode("latin-1") + b"\x00"
+    base_path_off = vol_id_off + len(vol_id)
+    li_size = base_path_off + len(base_path_bytes) + 1
+    li_hdr = struct.pack("<IIIIIII", li_size, li_hdr_size, 0x01, vol_id_off, base_path_off, 0, li_size - 1)
+    link_info = li_hdr + vol_id + base_path_bytes + b"\x00"
+
+    str_data = b""
+    if arguments:
+        arg_b = arguments.encode("latin-1")
+        str_data = struct.pack("<H", len(arg_b)) + arg_b
+
+    # TrackerDataBlock (0xA0000003)
+    mach_b = machine_id.encode("latin-1")[:16].ljust(16, b"\x00")
+    tracker = struct.pack("<IIII", 96, 0xA0000003, 88, 0) + mach_b + (b"\x00" * 64)
+    term = struct.pack("<I", 0)
+    return header + link_info + str_data + tracker + term
+
+
+class TestPhase3UserAndPostRemovalArtifacts(unittest.TestCase):
+
+    def test_mountpoints2_and_portable_device_attribution(self):
+        analyzer = WindowsUserArtifactAnalyzer()
+        d = _make_device(
+            vendor_id="0781",
+            product_id="5583",
+            serial_number="4C5300012345",
+            friendly_name="USB Device",
+        )
+        guid = "{aaaa1111-2222-3333-4444-555566667777}"
+        mounted_vols = {guid: "\\??\\usbstor#disk&ven_sandisk#4c5300012345&0#{53f56307}"}
+        sid_to_guids = {"S-1-5-21-1001": [guid]}
+        sid_to_user = {"S-1-5-21-1001": "soumit"}
+        portable = {"swd#wpdbusenum#_??_usb#4c5300012345": "Pixel 9 Pro"}
+
+        analyzer.correlate_mountpoints2([d], mounted_vols, sid_to_guids, sid_to_user, portable)
+        self.assertIn("soumit", d.properties.get("users", []))
+        self.assertEqual(d.properties.get("first_user"), "soumit")
+        self.assertIn(guid, d.properties.get("volume_guids", []))
+        self.assertEqual(d.friendly_name, "Pixel 9 Pro")
+
+    def test_binary_lnk_parser_and_jumplist_extraction(self):
+        raw_lnk = _build_test_lnk(
+            "E:\\Invoices\\payload.lnk",
+            volume_serial=0xCAFEBABE,
+            label="WORK_USB",
+            arguments="-ExecutionPolicy Bypass powershell.exe -enc SQBFAFgA",
+            machine_id="FORENSIC-WS",
+        )
+        parsed = parse_lnk_binary(raw_lnk, lnk_name="payload.lnk")
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["is_removable"])
+        self.assertEqual(parsed["volume_serial"], "CAFEBABE")
+        self.assertEqual(parsed["volume_label"], "WORK_USB")
+        self.assertEqual(parsed["local_base_path"], "E:\\Invoices\\payload.lnk")
+        self.assertEqual(parsed["machine_id"], "FORENSIC-WS")
+
+        analyzer = WindowsUserArtifactAnalyzer()
+        d = _make_device(device_class="Mass Storage", device_type="Storage", drive_letter="E:")
+        with tempfile.TemporaryDirectory() as recent_dir:
+            with open(os.path.join(recent_dir, "payload.lnk"), "wb") as f:
+                f.write(raw_lnk)
+            auto_dir = os.path.join(recent_dir, "AutomaticDestinations")
+            os.makedirs(auto_dir)
+            with open(os.path.join(auto_dir, "1b4dd67f29cb1962.automaticDestinations-ms"), "wb") as jf:
+                jf.write(b"\x00" * 128 + _build_test_lnk("E:\\Secret\\notes.txt", volume_serial=0xCAFEBABE))
+            analyzer.correlate_lnk_and_jumplists([d], recent_dir=recent_dir)
+
+        self.assertIn("CAFEBABE", d.properties.get("volume_serials", []))
+        self.assertIn("FORENSIC-WS", d.properties.get("lnk_machine_ids", []))
+        self.assertTrue(any("notes.txt" in r for r in d.properties.get("recent_files", [])))
+        self.assertTrue(len(d.properties.get("lnk_suspicious_targets", [])) > 0)
+
+    def test_prefetch_and_usn_burst_trigger_exfiltration_rules(self):
+        analyzer = WindowsUserArtifactAnalyzer()
+        guid = "{12345678-1234-1234-1234-1234567890ab}"
+        d = _make_device(
+            device_class="Mass Storage",
+            device_type="Storage",
+            drive_letter="E:",
+            properties={"volume_guids": [guid], "users": ["soumit"]},
+        )
+
+        # Uncompressed SCCA Prefetch fixture referencing Volume GUID
+        with tempfile.TemporaryDirectory() as pf_dir:
+            pf_path = os.path.join(pf_dir, "MIMIKATZ.EXE-1234ABCD.pf")
+            with open(pf_path, "wb") as pf:
+                pf.write(b"\x17\x00\x00\x00SCCA" + f"\\VOLUME{guid}\\TOOLS\\MIMIKATZ.EXE\x00".encode("utf-16le"))
+            refs = analyzer.extract_prefetch_references(pf_dir=pf_dir)
+            analyzer.apply_prefetch_references([d], refs)
+
+        self.assertTrue(any("MIMIKATZ.EXE" in x for x in d.properties.get("executed_from_usb", [])))
+
+        # Simulated `fsutil usn readjournal E: csv` burst
+        usn_lines = [
+            f"{i},\"doc_{i}.pdf\",0x80000100,File Create | Data Extend,2026-12-17 10:00:0{i % 9}"
+            for i in range(30)
+        ]
+        alert = analyzer.parse_usn_journal_lines(usn_lines, "E:")
+        self.assertIsNotNone(alert)
+        d.properties.setdefault("exfiltration_alerts", []).append(alert)
+
+        engine = ThreatRuleEngine()
+        engine.process(d)
+        names = {m.rule_name for m in d.rule_matches}
+        self.assertIn("Mass File Exfiltration", names)
+        self.assertIn("Exfiltration with Known User", names)
+        self.assertEqual(RiskEngine.assess_risk(d), "Critical")
 
 
 if __name__ == "__main__":

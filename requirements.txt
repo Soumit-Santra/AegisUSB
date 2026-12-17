@@ -23,6 +23,9 @@ scapy
 # Reporting (PDF)
 reportlab
 
+# Jump List OLE parsing (Optional)
+olefile
+
 # External Intel (IP Reputation)
 requests
 

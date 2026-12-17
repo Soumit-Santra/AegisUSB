@@ -200,6 +200,7 @@ class Renderer:
         net_alerts = getattr(device, "network_alerts", None) or []
         props  = device.properties or {}
         if all_a or props.get("badusb_alert") or props.get("exfiltration_alerts") \
+                or props.get("lnk_suspicious_targets") \
                 or device.network_exfil or device.process_alerts or device.payload_alerts \
                 or mem_alerts or net_alerts:
             out.append(_div(f"{_C_WARN}  Alerts  {_R}", W))
@@ -207,6 +208,8 @@ class Renderer:
                 out.append(_alr("⚡", props["badusb_alert"], _C_DANGER, W))
             for a in props.get("exfiltration_alerts", []):
                 out.append(_alr("◉", a, _C_CRIT, W))
+            for a in props.get("lnk_suspicious_targets", []):
+                out.append(_alr("▲", f"LNK Payload: {a}", _C_CRIT, W))
             for a in (device.anomaly_alerts or []):
                 out.append(_alr("▲", a, _C_WARN, W))
             for s in (device.spoof_alerts or []):
@@ -262,12 +265,15 @@ class Renderer:
                 out.append(_alr("▲", f"{f['filename']}  ({f.get('size_human','?')})",
                                  _C_WARN, W))
 
-        # Recent USB file references (from Windows Recent LNK artifacts)
+        # Recent USB file references & USB-executed binaries
         recent_files = (device.properties or {}).get("recent_files", [])
-        if recent_files:
+        executed_bins = (device.properties or {}).get("executed_from_usb", [])
+        if recent_files or executed_bins:
             out.append(_div(f"{_C_ACCENT}  Recent Access  {_R}", W))
             for rf in recent_files[:5]:
                 out.append(_alr("▪", rf, _C_FGL, W))
+            for eb in executed_bins[:5]:
+                out.append(_alr("▶", f"Prefetch: {eb}", _C_WARN, W))
 
         # Users
         users = (device.properties or {}).get("users", [])
@@ -385,8 +391,14 @@ class Renderer:
                         f'<td>{esc(str(evt.get("source", "")))}</td></tr>'
                     )
                 html.append("</table>")
-            if d.anomaly_alerts or d.rule_matches or mem_alerts or net_alerts or d.payload_alerts:
+            if d.anomaly_alerts or d.rule_matches or mem_alerts or net_alerts or d.payload_alerts \
+                    or (d.properties or {}).get("exfiltration_alerts") \
+                    or (d.properties or {}).get("lnk_suspicious_targets"):
                 html.append("<h3>Security Alerts</h3>")
+                for a in (d.properties or {}).get("exfiltration_alerts", []):
+                    html.append(f'<div class="alert">📤 {esc(str(a))}</div>')
+                for a in (d.properties or {}).get("lnk_suspicious_targets", []):
+                    html.append(f'<div class="alert">🔗 LNK Payload: {esc(str(a))}</div>')
                 for a in d.anomaly_alerts:
                     html.append(f'<div class="alert">⚠️ {esc(str(a))}</div>')
                 for m in d.rule_matches:

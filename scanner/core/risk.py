@@ -35,6 +35,8 @@ class RiskEngine:
         "spoof_alert": 40,
         "badusb_alert": 50,
         "microcontroller_vid": 10,
+        "usb_execution": 25,
+        "suspicious_lnk": 35,
     }
 
     @staticmethod
@@ -86,6 +88,10 @@ class RiskEngine:
             score += RiskEngine.WEIGHTS["microcontroller_vid"]
         if device.properties and device.properties.get("exfiltration_alerts"):
             score += RiskEngine.WEIGHTS["exfiltration_alert"]
+        if device.properties and device.properties.get("executed_from_usb"):
+            score += RiskEngine.WEIGHTS["usb_execution"]
+        if device.properties and device.properties.get("lnk_suspicious_targets"):
+            score += RiskEngine.WEIGHTS["suspicious_lnk"]
 
         return score
 

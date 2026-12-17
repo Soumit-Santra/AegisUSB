@@ -118,6 +118,12 @@ class ReportGenerator:
                     alerts.extend([f"Anomaly: {a}" for a in d.anomaly_alerts])
                 if d.rule_matches:
                     alerts.extend([f"Threat: [{m.severity}] {m.rule_name}" for m in d.rule_matches])
+                for a in (d.properties or {}).get("exfiltration_alerts", []):
+                    alerts.append(f"Exfiltration: {a}")
+                for a in (d.properties or {}).get("lnk_suspicious_targets", []):
+                    alerts.append(f"LNK Payload: {a}")
+                for a in (d.properties or {}).get("executed_from_usb", []):
+                    alerts.append(f"USB Execution (Prefetch): {a}")
                 for a in getattr(d, "network_alerts", None) or []:
                     alerts.append(f"Network: {a.get('message') or a.get('type', 'Network Alert')}")
                 for a in getattr(d, "memory_alerts", None) or []:
