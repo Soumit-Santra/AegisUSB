@@ -66,8 +66,9 @@ class BehavioralBaseline:
     WORKING_HOURS = (6, 22)
     _JSON_FILE = os.path.join(os.path.expanduser("~"), ".scanner_baseline.json")
 
-    def __init__(self, conn=None, db_lock=None):
+    def __init__(self, conn=None, db_lock=None, json_file: Optional[str] = None):
         self.conn, self.db_lock = conn, db_lock or threading.Lock()
+        self._json_file = json_file or self._JSON_FILE
         self._known_vendors: Set[str] = set()
         self._known_serials: Set[str] = set()
         self._known_users: Set[str] = set()
@@ -76,8 +77,8 @@ class BehavioralBaseline:
     def _load_baseline(self):
         """Load known hardware history from local persistence."""
         try:
-            if os.path.exists(self._JSON_FILE):
-                with open(self._JSON_FILE, encoding="utf-8") as f:
+            if os.path.exists(self._json_file):
+                with open(self._json_file, encoding="utf-8") as f:
                     raw = json.load(f)
                 data = raw.get(platform.node(), {}) if isinstance(raw, dict) else {}
                 for v in data.get("vendors", []):
@@ -109,10 +110,13 @@ class BehavioralBaseline:
     def _save_history(self):
         """Persist updated history into the local baseline file without clobbering other hosts."""
         try:
+            parent = os.path.dirname(self._json_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             all_data: Dict[str, Any] = {}
-            if os.path.exists(self._JSON_FILE):
+            if os.path.exists(self._json_file):
                 try:
-                    with open(self._JSON_FILE, "r", encoding="utf-8") as f:
+                    with open(self._json_file, "r", encoding="utf-8") as f:
                         existing = json.load(f)
                         if isinstance(existing, dict):
                             all_data = existing
@@ -125,7 +129,7 @@ class BehavioralBaseline:
                 "users": sorted(self._known_users),
                 "last_updated": datetime.now(timezone.utc).isoformat(),
             }
-            with open(self._JSON_FILE, "w", encoding="utf-8") as f:
+            with open(self._json_file, "w", encoding="utf-8") as f:
                 json.dump(all_data, f, indent=2)
         except Exception as e:
             log.debug("Failed to save baseline history: %s", e)

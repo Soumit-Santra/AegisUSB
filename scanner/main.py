@@ -31,6 +31,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, _project_root)
 
 from scanner.core.case_manager import CaseManager
+from scanner.core.custody import ChainOfCustodyManifest, check_read_only_volumes
 from scanner.core.device import USBDevice
 from scanner.core.fingerprint import FingerprintService
 from scanner.core.intel import ExternalIntelService
@@ -113,6 +114,20 @@ class ScannerApp:
     """
     def __init__(self, args):
         self.args = args
+        self.case_dir = os.path.abspath(args.case_dir) if getattr(args, "case_dir", None) else None
+        if self.case_dir:
+            os.makedirs(self.case_dir, exist_ok=True)
+
+        self.manifest = ChainOfCustodyManifest(
+            case_id=getattr(args, "case_id", None),
+            examiner=getattr(args, "examiner", None),
+            case_dir=self.case_dir,
+            read_only_checked=bool(getattr(args, "read_only_check", False)),
+        )
+        self.manifest_path = (
+            os.path.join(self.case_dir, "case_manifest.json") if self.case_dir else None
+        )
+
         self.threat_engine = ThreatRuleEngine()
         if args.rules:
             self.threat_engine.load_rules_dir(args.rules)
@@ -122,11 +137,16 @@ class ScannerApp:
             vt_key=os.getenv("VIRUSTOTAL_KEY")
         )
 
+        baseline_file = os.path.join(self.case_dir, "baseline.json") if self.case_dir else None
+        quarantine_dir = os.path.join(self.case_dir, "quarantine") if self.case_dir else None
+        db_path = os.path.join(self.case_dir, ".aegisusb_case.db") if self.case_dir else None
+
         # Dependency Injection: Register Engines
-        EngineRegistry.register("baseline", BehavioralBaseline())
+        EngineRegistry.register("baseline", BehavioralBaseline(json_file=baseline_file))
         EngineRegistry.register("forensics", FileForensics(
             yara_rules_path=args.yara if hasattr(args, "yara") else None,
-            intel_service=self.intel
+            intel_service=self.intel,
+            quarantine_dir=quarantine_dir,
         ))
         EngineRegistry.register("payload", PayloadDetector())
         EngineRegistry.register("process", ProcessCorrelator())
@@ -135,18 +155,28 @@ class ScannerApp:
         EngineRegistry.register("rules", self.threat_engine)
 
         self.id_lookup = USBIDLookup()
-        self.case_manager = CaseManager()
+        self.case_manager = CaseManager(db_path=db_path)
         self.discovery = WindowsDiscovery() if platform.system() == "Windows" else LinuxDiscovery()
 
         self.pipeline = ScanPipeline(EngineRegistry.get_all())
 
     async def run_scan(self) -> List[USBDevice]:
         """Orchestrate a high-performance forensic scan through the async pipeline."""
-        log.info("Forensic Scan: Reconstructing historic and live hardware state...")
+        log.info(
+            "Forensic Scan [Case %s | Examiner %s]: Reconstructing hardware state...",
+            self.manifest.case_id,
+            self.manifest.examiner,
+        )
         try:
             devices = self.discovery.scan()
+            if getattr(self.args, "read_only_check", False):
+                for warn in check_read_only_volumes(devices):
+                    self.manifest.add_warning(warn)
+                    log.warning(warn)
+
             for d in devices:
                 try:
+                    d.case_id = self.manifest.case_id
                     v_name, p_name = self.id_lookup.lookup(
                         d.vendor_id, d.product_id, fallback_vendor=d.vendor_name
                     )
@@ -170,11 +200,21 @@ class ScannerApp:
             for d in devices:
                 try:
                     d.risk_level = RiskEngine.assess_risk(d)
+                    d.evidence_hash = FingerprintService.calculate_evidence_hash(d)
+                    for rec in (d.file_forensics or []):
+                        qpath = rec.get("quarantine_path")
+                        if qpath:
+                            self.manifest.add_artifact("quarantine", qpath)
+                            self.manifest.add_artifact("quarantine_meta", qpath + ".meta.json")
                     baseline = EngineRegistry.get("baseline")
                     if baseline:
                         baseline.update(d)
                 except Exception as e:
                     log.error("Post-analysis failed for %s: %s", d.serial_number, e)
+
+            self.manifest.set_devices(devices)
+            if self.manifest_path:
+                self.manifest.write(self.manifest_path)
 
             self._notify_external_systems(devices)
             return devices
@@ -294,6 +334,10 @@ def main():
     parser.add_argument("-m", "--monitor", action="store_true", help="Real-time hardware monitoring mode")
     parser.add_argument("-r", "--rules", help="Path to custom threat rules directory")
     parser.add_argument("-y", "--yara", help="Path to YARA rules file")
+    parser.add_argument("--case-dir", help="Isolated examiner output directory for DB, quarantine, and manifest")
+    parser.add_argument("--case-id", help="Explicit forensic Case ID (auto-generated UTC ID if omitted)")
+    parser.add_argument("--examiner", help="Examiner name recorded in Chain-of-Custody metadata")
+    parser.add_argument("--read-only-check", action="store_true", help="Warn if mounted target USB volumes are writable")
 
     args = parser.parse_args()
     setup_logging(verbose=args.verbose)
@@ -331,6 +375,11 @@ def main():
             for i, d in enumerate(devices, 1):
                 print(Renderer.render_device(d, display_number=i))
 
+            if app.manifest.collection_warnings:
+                print(f"\n{YELLOW}--- Collection Warnings ---{RESET}")
+                for warn in app.manifest.collection_warnings:
+                    print(f"{YELLOW}[!] {warn}{RESET}")
+
             while True:
                 print(f"\n{CYAN}--- Export Wizard ---{RESET}")
                 print("1. Save Text Evidence Log (.txt)")
@@ -339,17 +388,21 @@ def main():
                 print("4. Save Elite PDF Forensic Report (.pdf)")
                 print("5. Push Metadata to SIEM Integration")
                 print("6. Save Results to Forensic Database (.db)")
-                print("7. Exit Wizard")
+                print("7. Save Chain-of-Custody Manifest (.json)")
+                print("8. Exit Wizard")
 
-                choice = input("Select (1-7): ").strip()
-                if choice == "7" or not choice:
+                choice = input("Select (1-8): ").strip()
+                if choice == "8" or not choice:
                     break
 
                 save_path = ""
-                if choice in ["1", "2", "3", "4"]:
-                    save_path = input("Enter save path/filename (e.g., report): ").strip()
+                if choice in ["1", "2", "3", "4", "7"]:
+                    default_hint = "case_manifest" if choice == "7" else "report"
+                    save_path = input(f"Enter save path/filename (e.g., {default_hint}): ").strip()
                     if not save_path:
                         continue
+                    if app.case_dir and not os.path.isabs(save_path):
+                        save_path = os.path.join(app.case_dir, save_path)
                     parent_dir = os.path.dirname(save_path)
                     if parent_dir:
                         os.makedirs(parent_dir, exist_ok=True)
@@ -361,14 +414,21 @@ def main():
                         content = "\n\n".join([Renderer.render_device(d, i + 1) for i, d in enumerate(devices)])
                         with open(save_path, "w", encoding="utf-8") as f:
                             f.write(content)
+                        app.manifest.add_artifact("txt_report", save_path)
                         print(f"{GREEN}Text Log saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "2":
                         if not save_path.endswith(".html"):
                             save_path += ".html"
-                        content = Renderer.render_html(devices)
+                        content = Renderer.render_html(
+                            devices,
+                            case_id=app.manifest.case_id,
+                            examiner=app.manifest.examiner,
+                            collection_warnings=app.manifest.collection_warnings,
+                        )
                         with open(save_path, "w", encoding="utf-8") as f:
                             f.write(content)
+                        app.manifest.add_artifact("html_report", save_path)
                         print(f"{GREEN}HTML Dashboard saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "3":
@@ -383,12 +443,20 @@ def main():
                         content = json.dumps([dataclasses.asdict(d) for d in devices], default=serialize, indent=2)
                         with open(save_path, "w", encoding="utf-8") as f:
                             f.write(content)
+                        app.manifest.add_artifact("json_report", save_path)
                         print(f"{GREEN}JSON Data Hub saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "4":
                         if not save_path.endswith(".pdf"):
                             save_path += ".pdf"
-                        if ReportGenerator.generate_pdf(devices, save_path):
+                        if ReportGenerator.generate_pdf(
+                            devices,
+                            save_path,
+                            case_id=app.manifest.case_id,
+                            examiner=app.manifest.examiner,
+                            collection_warnings=app.manifest.collection_warnings,
+                        ):
+                            app.manifest.add_artifact("pdf_report", save_path)
                             print(f"{GREEN}Elite PDF Report saved to: {os.path.abspath(save_path)}{RESET}")
 
                     elif choice == "5":
@@ -397,8 +465,24 @@ def main():
                         print(f"{GREEN}Metadata processed for SIEM integration.{RESET}")
 
                     elif choice == "6":
-                        app.case_manager.record_scan(devices)
+                        app.case_manager.record_scan(
+                            devices,
+                            case_id=app.manifest.case_id,
+                            examiner=app.manifest.examiner,
+                            started_utc=app.manifest.scan_started_utc,
+                            manifest_path=app.manifest_path,
+                        )
+                        app.manifest.add_artifact("sqlite_db", app.case_manager.db_file)
                         print(f"{GREEN}Session recorded into the forensic case database.{RESET}")
+
+                    elif choice == "7":
+                        if not save_path.endswith(".json"):
+                            save_path += ".json"
+                        out_manifest = app.manifest.write(save_path)
+                        print(f"{GREEN}Chain-of-Custody Manifest saved to: {out_manifest}{RESET}")
+
+                    if app.manifest_path and choice in ["1", "2", "3", "4", "6"]:
+                        app.manifest.write(app.manifest_path)
 
                 except Exception as e:
                     print(f"{RED}Export action failed: {e}{RESET}")

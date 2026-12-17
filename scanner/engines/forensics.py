@@ -8,7 +8,7 @@ import os
 import hashlib
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Optional, Tuple, Any
 from concurrent.futures import ThreadPoolExecutor
 from ..core.device import USBDevice
@@ -33,9 +33,15 @@ class FileForensics:
     AUTORUN_NAMES = {"autorun.inf", "autorun.ini", "desktop.ini"}
     MAX_FILES_SCANNED = 2000
 
-    def __init__(self, yara_rules_path: Optional[str] = None, intel_service=None):
+    def __init__(
+        self,
+        yara_rules_path: Optional[str] = None,
+        intel_service=None,
+        quarantine_dir: Optional[str] = None,
+    ):
         self._intel = intel_service
         self._yara_rules = None
+        self.quarantine_dir = quarantine_dir
         if yara_rules_path:
             try:
                 import yara
@@ -257,7 +263,8 @@ class FileForensics:
         sha256 = record.get("sha256")
         if not sha256:
             return
-        q_root = os.path.join(os.getcwd(), "quarantine", datetime.now().strftime("%Y%m%d"))
+        base_q = self.quarantine_dir or os.path.join(os.getcwd(), "quarantine")
+        q_root = os.path.join(base_q, datetime.now(timezone.utc).strftime("%Y%m%d"))
         try:
             os.makedirs(q_root, exist_ok=True)
             dest = os.path.join(q_root, sha256)
@@ -269,7 +276,7 @@ class FileForensics:
                     json.dump({
                         "original_path": record["path"],
                         "sha256": sha256,
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                         "reason": (
                             f"Suspicious extension {record['extension']} or "
                             f"entropy {record.get('entropy')} or Magic/YARA hit"
@@ -279,5 +286,6 @@ class FileForensics:
                         "double_extension": record.get("double_extension"),
                     }, f, indent=2)
                 log.info("Forensic artifact quarantined: %s", record["filename"])
+            record["quarantine_path"] = dest
         except Exception as e:
             log.debug("Quarantine failed for %s: %s", record["filename"], e)

@@ -6,8 +6,8 @@ exporting forensic metadata to external systems like SIEMs.
 """
 import os
 import logging
-from datetime import datetime
-from typing import List
+from datetime import datetime, timezone
+from typing import List, Optional
 from xml.sax.saxutils import escape as xml_escape
 from ..core.device import USBDevice
 
@@ -23,7 +23,13 @@ class ReportGenerator:
     """
 
     @staticmethod
-    def generate_pdf(devices: List[USBDevice], output_path: str):
+    def generate_pdf(
+        devices: List[USBDevice],
+        output_path: str,
+        case_id: Optional[str] = None,
+        examiner: Optional[str] = None,
+        collection_warnings: Optional[List[str]] = None,
+    ):
         """Generate a high-fidelity PDF forensic report."""
         try:
             from reportlab.lib import colors
@@ -48,9 +54,16 @@ class ReportGenerator:
             )
 
             elements.append(Paragraph("AegisUSB Forensic Intelligence Report", title_style))
-            elements.append(Paragraph(f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles["Normal"]))
+            elements.append(Paragraph(f"Case ID: {xml_escape(str(case_id or 'N/A'))} | Examiner: {xml_escape(str(examiner or 'N/A'))}", styles["Normal"]))
+            elements.append(Paragraph(f"Generated on: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}", styles["Normal"]))
             elements.append(Paragraph(f"Total Devices Scanned: {len(devices)}", styles["Normal"]))
-            elements.append(Spacer(1, 20))
+            elements.append(Spacer(1, 14))
+
+            if collection_warnings:
+                elements.append(Paragraph("Collection Warnings &amp; Limitations", styles["Heading3"]))
+                for w in collection_warnings:
+                    elements.append(Paragraph(f"• {xml_escape(str(w))}", styles["Normal"]))
+                elements.append(Spacer(1, 12))
 
             for i, d in enumerate(devices, 1):
                 elements.append(Paragraph(f"Device #{i}: {xml_escape(str(d.friendly_name or 'Unknown'))}", styles["Heading2"]))
@@ -78,6 +91,7 @@ class ReportGenerator:
                     ["Manufacturer", d.vendor_name or "Unknown"],
                     ["Device Class", d.device_class or "Unknown"],
                     ["Drive Letter", d.drive_letter or "N/A"],
+                    ["Evidence SHA-256", d.evidence_hash or "N/A"],
                 ]
                 t = Table(data, colWidths=[120, 300])
                 t.setStyle(

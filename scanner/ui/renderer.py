@@ -6,7 +6,7 @@ both high-fidelity ANSI terminal cards and styled HTML reports.
 """
 import html as html_lib
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any, Tuple
 from ..core.device import USBDevice
 
@@ -292,11 +292,17 @@ class Renderer:
         out.append(_bot(W))
         return "\n".join(out)
     @staticmethod
-    def render_html(devices: List[USBDevice], case_id: str = "N/A") -> str:
+    def render_html(
+        devices: List[USBDevice],
+        case_id: str = "N/A",
+        examiner: Optional[str] = None,
+        collection_warnings: Optional[List[str]] = None,
+    ) -> str:
         """Generate a professional styled HTML forensic report."""
         esc = html_lib.escape
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         safe_case_id = esc(str(case_id))
+        safe_examiner = esc(str(examiner or "N/A"))
         html = [f"""
 <!DOCTYPE html>
 <html>
@@ -307,6 +313,7 @@ class Renderer:
         body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f4f7f6; color: #333; margin: 40px; }}
         .header {{ background: #2c3e50; color: white; padding: 20px; border-radius: 8px 8px 0 0; }}
         .meta {{ background: #ecf0f1; padding: 10px 20px; border-bottom: 2px solid #bdc3c7; font-size: 0.9em; }}
+        .warn-box {{ background: #fff8e1; border-left: 6px solid #f39c12; padding: 12px 16px; margin-top: 16px; border-radius: 4px; }}
         .device-card {{ background: white; margin-top: 20px; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); border-left: 10px solid #7f8c8d; }}
         .device-card.High {{ border-left-color: #e67e22; }}
         .device-card.Critical {{ border-left-color: #e74c3c; }}
@@ -324,13 +331,23 @@ class Renderer:
 </head>
 <body>
     <div class="header"><h1>AegisUSB Forensic Scan Report</h1></div>
-    <div class="meta">Case ID: <strong>{safe_case_id}</strong> | Generated: {esc(now)} | Devices: {len(devices)}</div>
+    <div class="meta">Case ID: <strong>{safe_case_id}</strong> | Examiner: <strong>{safe_examiner}</strong> | Generated: {esc(now_utc)} | Devices: {len(devices)}</div>
         """]
+
+        if collection_warnings:
+            html.append('<div class="warn-box"><strong>Collection Warnings &amp; Limitations:</strong><ul>')
+            for w in collection_warnings:
+                html.append(f"<li>{esc(str(w))}</li>")
+            html.append("</ul></div>")
 
         for d in devices:
             risk = d.risk_level if d.risk_level in ("Critical", "High", "Medium", "Low") else "Low"
             mem_alerts = getattr(d, "memory_alerts", None) or []
             net_alerts = getattr(d, "network_alerts", None) or []
+            ev_hash_row = (
+                f'<p><span class="label">Evidence SHA-256:</span> <code>{esc(str(d.evidence_hash))}</code></p>'
+                if d.evidence_hash else ""
+            )
             html.append(f"""
     <div class="device-card {esc(risk)}">
         <h2>{esc(d.friendly_name or 'Unknown Device')} <span style="float:right; font-size: 0.6em; color: #bdc3c7;">{esc(risk.upper())} RISK</span></h2>
@@ -338,6 +355,7 @@ class Renderer:
         <p><span class="label">VID / PID:</span> {esc(str(d.vendor_id))} / {esc(str(d.product_id))}</p>
         <p><span class="label">Manufacturer:</span> {esc(d.vendor_name or 'N/A')}</p>
         <p><span class="label">Device Class:</span> {esc(d.device_class or 'N/A')}</p>
+        {ev_hash_row}
 """)
             if d.anomaly_alerts or d.rule_matches or mem_alerts or net_alerts or d.payload_alerts:
                 html.append("<h3>Security Alerts</h3>")

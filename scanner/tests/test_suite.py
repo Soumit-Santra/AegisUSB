@@ -17,6 +17,13 @@ from unittest.mock import MagicMock, patch, AsyncMock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from scanner.core.device import USBDevice
+from scanner.core.custody import (
+    ChainOfCustodyManifest,
+    check_read_only_volumes,
+    generate_case_id,
+    sha256_file,
+)
+from scanner.core.fingerprint import FingerprintService
 from scanner.core.risk import RiskEngine
 from scanner.core.pipeline import ScanPipeline
 from scanner.core.case_manager import CaseManager
@@ -606,6 +613,123 @@ class TestLinuxDiscoveryAndEngines(unittest.TestCase):
             with open(os.path.join(iface_dev, "idProduct"), "w") as f: f.write("8153")
             d = _make_device(vendor_id="0bda", product_id="8153", device_class="Network Adapter")
             self.assertEqual(net_eng._find_associated_interface_linux(d, net_root=tmpdir), "usb0")
+
+
+# 10. PHASE 1 EVIDENCE INTEGRITY & CASE ISOLATION TESTS
+
+class TestPhase1EvidenceIntegrity(unittest.TestCase):
+
+    def test_case_id_and_canonical_evidence_hash(self):
+        cid = generate_case_id()
+        self.assertTrue(cid.startswith("AEGIS-"))
+
+        d = _make_device(
+            case_id=cid,
+            first_connect=datetime(2026, 12, 16, 10, 0, 0),
+            last_connect=datetime(2026, 12, 16, 10, 5, 0),
+        )
+        h1 = FingerprintService.calculate_evidence_hash(d)
+        h2 = FingerprintService.calculate_evidence_hash(d)
+        self.assertEqual(len(h1), 64)
+        self.assertEqual(h1, h2)
+
+        d.anomaly_alerts.append("NEW_HARDWARE: test")
+        h3 = FingerprintService.calculate_evidence_hash(d)
+        self.assertNotEqual(h1, h3)
+
+    def test_manifest_records_artifacts_sha256_and_warnings(self):
+        import json
+        with tempfile.TemporaryDirectory() as case_dir:
+            report_path = os.path.join(case_dir, "report.txt")
+            with open(report_path, "w", encoding="utf-8") as f:
+                f.write("forensic-evidence")
+
+            manifest = ChainOfCustodyManifest(
+                case_id="AEGIS-TEST-001",
+                examiner="analyst1",
+                case_dir=case_dir,
+                read_only_checked=True,
+            )
+            manifest.add_warning("WRITE_RISK: Volume E:\\ is read-write")
+            d = _make_device(case_id="AEGIS-TEST-001")
+            d.evidence_hash = FingerprintService.calculate_evidence_hash(d)
+            manifest.set_devices([d])
+            manifest.add_artifact("txt_report", report_path)
+
+            out_path = os.path.join(case_dir, "case_manifest.json")
+            manifest.write(out_path)
+            with open(out_path, encoding="utf-8") as f:
+                saved = json.load(f)
+
+            self.assertEqual(saved["case_id"], "AEGIS-TEST-001")
+            self.assertEqual(saved["examiner"], "analyst1")
+            self.assertEqual(len(saved["artifacts"]), 1)
+            self.assertEqual(saved["artifacts"][0]["sha256"], sha256_file(report_path))
+            self.assertIn("WRITE_RISK", saved["collection_warnings"][0])
+
+    def test_case_manager_isolated_db_and_legacy_migration(self):
+        with tempfile.TemporaryDirectory() as case_dir:
+            db_path = os.path.join(case_dir, "legacy.db")
+            # Simulate a legacy DB missing case_id and evidence_hash columns
+            with closing(sqlite3.connect(db_path)) as conn:
+                with conn:
+                    conn.execute(
+                        "CREATE TABLE devices (serial TEXT PRIMARY KEY, vid TEXT, pid TEXT, "
+                        "vendor_name TEXT, friendly_name TEXT, first_seen TIMESTAMP, "
+                        "last_seen TIMESTAMP, risk_score INTEGER)"
+                    )
+
+            cm = CaseManager(db_path=db_path)
+            d = _make_device(serial_number="MIGRATE-001", case_id="AEGIS-CASE-99")
+            d.evidence_hash = FingerprintService.calculate_evidence_hash(d)
+            cm.record_scan([d], case_id="AEGIS-CASE-99", examiner="examinerA")
+
+            with closing(sqlite3.connect(db_path)) as conn:
+                row = conn.execute(
+                    "SELECT case_id, evidence_hash FROM devices WHERE serial=?", ("MIGRATE-001",)
+                ).fetchone()
+                case_row = conn.execute(
+                    "SELECT examiner FROM cases WHERE case_id=?", ("AEGIS-CASE-99",)
+                ).fetchone()
+            self.assertEqual(row, ("AEGIS-CASE-99", d.evidence_hash))
+            self.assertEqual(case_row, ("examinerA",))
+
+    def test_file_forensics_and_baseline_respect_isolated_case_dir(self):
+        with tempfile.TemporaryDirectory() as case_dir, tempfile.TemporaryDirectory() as usb_dir:
+            sample = os.path.join(usb_dir, "dropper.ps1")
+            with open(sample, "w", encoding="utf-8") as f:
+                f.write("Invoke-Expression 'calc'")
+
+            q_dir = os.path.join(case_dir, "quarantine")
+            ff = FileForensics(quarantine_dir=q_dir)
+            d = _make_device(device_class="Mass Storage", drive_letter=usb_dir)
+            ff.process(d)
+
+            self.assertEqual(len(d.file_forensics), 1)
+            qpath = d.file_forensics[0].get("quarantine_path")
+            self.assertIsNotNone(qpath)
+            self.assertTrue(os.path.abspath(qpath).startswith(os.path.abspath(q_dir)))
+            self.assertTrue(os.path.exists(qpath + ".meta.json"))
+
+            bl_path = os.path.join(case_dir, "baseline.json")
+            bl = BehavioralBaseline(json_file=bl_path)
+            bl.update(d)
+            self.assertTrue(os.path.exists(bl_path))
+
+    def test_read_only_check_and_html_report_integrity_fields(self):
+        d = _make_device(drive_letter="E:")
+        d.evidence_hash = "ab" * 32
+        with patch("scanner.core.custody.is_volume_read_only", return_value=False):
+            warns = check_read_only_volumes([d])
+        self.assertTrue(any("WRITE_RISK" in w for w in warns))
+
+        html = Renderer.render_html(
+            [d], case_id="AEGIS-HTML-1", examiner="lead_dfir", collection_warnings=warns
+        )
+        self.assertIn("AEGIS-HTML-1", html)
+        self.assertIn("lead_dfir", html)
+        self.assertIn("ab" * 32, html)
+        self.assertIn("WRITE_RISK", html)
 
 
 if __name__ == "__main__":

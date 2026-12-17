@@ -219,6 +219,10 @@ options:
   -m, --monitor         Real-time device monitoring mode (Ctrl+C to exit)
   -r RULES, --rules     Path to a directory of custom JSON threat rules
   -y YARA, --yara       Path to a compiled YARA rules file
+  --case-dir CASE_DIR   Isolated examiner directory for DB, quarantine, and manifest
+  --case-id CASE_ID     Explicit forensic Case ID (auto-generated UTC ID if omitted)
+  --examiner EXAMINER   Examiner name recorded in Chain-of-Custody metadata
+  --read-only-check     Warn if mounted target USB volumes are writable
 ```
 
 ### Example Workflows
@@ -284,7 +288,8 @@ scanner/
 │   ├── pipeline.py        # Async engine orchestration pipeline
 │   ├── registry.py        # Engine dependency injection registry
 │   ├── intel.py           # AbuseIPDB + VirusTotal external intel service
-│   └── case_manager.py    # SQLite evidence and case database
+│   ├── case_manager.py    # SQLite evidence and case database
+│   └── custody.py         # Chain-of-Custody manifest, SHA-256 & read-only checks
 ├── engines/
 │   ├── baseline.py        # Behavioral anomaly detection + Windows/Linux discovery
 │   ├── forensics.py       # File-level forensics, entropy, YARA, ADS, quarantine
@@ -325,6 +330,7 @@ After every scan, an interactive export wizard offers:
 | 4 | `.pdf` | Professional forensic reports (requires ReportLab) |
 | 5 | SIEM push | Real-time platform forwarding |
 | 6 | `.db` | SQLite evidence snapshot for case handoff |
+| 7 | `.json` | Chain-of-Custody SHA-256 manifest (`case_manifest.json`) |
 
 ---
 
