@@ -253,14 +253,22 @@ sudo python -m scanner.main --monitor
 sudo python -m scanner.main --rules ./my_rules/ --yara ./signatures.yar
 ```
 
-**Enable external intel lookups:**
+**Enable external intel & SIEM forwarding (Optional):**
+
+> [!NOTE]
+> Creating a `.env` file is **100% optional**. All local and offline forensic features (hardware discovery, BadUSB detection, Registry/SetupAPI/EVTX/LNK/Prefetch/USN parsing, file/YARA/PE/macro/ISO scanning, quarantine, manifests, and reports) work offline without `.env`.
+
+Only configure `.env` if you want optional cloud/SIEM integrations (`ABUSEIPDB_KEY`, `VIRUSTOTAL_KEY`, or `SIEM_WEBHOOK_URL`):
 
 1. Copy `.env.example` to `.env`:
    ```bash
    cp .env.example .env  # Linux/macOS
    copy .env.example .env # Windows
    ```
-2. Open `.env` and enter your API keys.
+2. Open `.env` and fill in only the keys you need (`.env` is gitignored so your keys stay local):
+   - `VIRUSTOTAL_KEY` — checks scanned file SHA-256 hashes against VirusTotal
+   - `ABUSEIPDB_KEY` — checks public IPs captured on USB network adapters against AbuseIPDB
+   - `SIEM_WEBHOOK_URL` — forwards device metadata over HTTP via Export Wizard option 5
 3. Run the scanner normally:
    ```bash
    python -m scanner.main

@@ -64,32 +64,33 @@ class MemoryForensicsEngine:
         try:
             proc = psutil.Process(pid)
 
-            # 1. Module path inspection via psutil memory_maps
-            try:
-                maps = proc.memory_maps(grouped=False)
-                for m in maps:
-                    perms = getattr(m, "perms", "") or ""
-                    mpath = getattr(m, "path", "") or ""
-                    if "x" in perms and not mpath.strip():
-                        findings.append({
-                            "type": "REFLECTIVE_INJECTION",
-                            "severity": "Critical",
-                            "pid": pid,
-                            "address": m.addr,
-                            "message": f"PID {pid}: Orphaned executable memory segment at {m.addr} (No backing file).",
-                            "details": f"Memory region at {m.addr} has '{perms}' with no file on disk.",
-                        })
-                    elif mpath and self._is_suspicious_path(mpath):
-                        findings.append({
-                            "type": "SENSITIVE_MODULE_LOAD",
-                            "severity": "High",
-                            "pid": pid,
-                            "path": mpath,
-                            "message": f"PID {pid}: Executable module loaded from high-risk directory: {mpath}",
-                            "details": f"Process loaded code from: {mpath}",
-                        })
-            except (psutil.AccessDenied, psutil.NoSuchProcess):
-                pass
+            # 1. Module path inspection via psutil memory_maps (Linux/Windows; unsupported on macOS)
+            if hasattr(proc, "memory_maps"):
+                try:
+                    maps = proc.memory_maps(grouped=False)
+                    for m in maps:
+                        perms = getattr(m, "perms", "") or ""
+                        mpath = getattr(m, "path", "") or ""
+                        if "x" in perms and not mpath.strip():
+                            findings.append({
+                                "type": "REFLECTIVE_INJECTION",
+                                "severity": "Critical",
+                                "pid": pid,
+                                "address": m.addr,
+                                "message": f"PID {pid}: Orphaned executable memory segment at {m.addr} (No backing file).",
+                                "details": f"Memory region at {m.addr} has '{perms}' with no file on disk.",
+                            })
+                        elif mpath and self._is_suspicious_path(mpath):
+                            findings.append({
+                                "type": "SENSITIVE_MODULE_LOAD",
+                                "severity": "High",
+                                "pid": pid,
+                                "path": mpath,
+                                "message": f"PID {pid}: Executable module loaded from high-risk directory: {mpath}",
+                                "details": f"Process loaded code from: {mpath}",
+                            })
+                except (psutil.AccessDenied, psutil.NoSuchProcess, NotImplementedError, AttributeError):
+                    pass
 
             # 2. Windows VirtualQueryEx scan for unbacked private executable memory
             if platform.system() == "Windows":
@@ -151,10 +152,10 @@ class MemoryForensicsEngine:
         return findings
 
     def _is_suspicious_path(self, path: str) -> bool:
-        """Checks if a module path is in a high-risk directory (Windows or Linux)."""
+        """Checks if a module path is in a high-risk directory (Windows, Linux, macOS)."""
         low_path = path.lower().replace("/", "\\")
         risk_dirs = [
             "\\temp\\", "\\appdata\\", "\\users\\public\\", "\\downloads\\",
-            "\\tmp\\", "\\dev\\shm\\", "\\var\\tmp\\",
+            "\\tmp\\", "\\dev\\shm\\", "\\var\\tmp\\", "\\private\\tmp\\", "\\users\\shared\\",
         ]
         return any(d in low_path for d in risk_dirs)

@@ -3,7 +3,16 @@ AegisUSB: High-Performance Event-Driven Forensic Scanner.
 
 This module serves as the primary entry point for the AegisUSB forensic suite,
 orchestrating device discovery, risk assessment, and real-time monitoring.
+
+Author: Soumit Santra
+Copyright (c) 2026 Soumit Santra
+License: MIT
 """
+__author__ = "Soumit Santra"
+__copyright__ = "Copyright (c) 2026 Soumit Santra"
+__license__ = "MIT"
+__version__ = "2.1.0"
+
 import argparse
 import asyncio
 import ctypes
@@ -326,7 +335,10 @@ class ScannerApp:
                 finally:
                     hid_monitor.stop()
             except ImportError:
-                log.info("Linux USB monitoring active (2s diff polling; install pyudev for netlink events)...")
+                if platform.system() == "Darwin":
+                    log.info("macOS USB monitoring active (2s diff polling)...")
+                else:
+                    log.info("Linux USB monitoring active (2s diff polling; install pyudev for netlink events)...")
                 try:
                     while True:
                         await asyncio.sleep(2)
@@ -342,7 +354,11 @@ def main():
     Parses arguments, enforces administrative security boundaries, and
     executes the requested operational mode (Scan, Monitor, or Export).
     """
-    parser = argparse.ArgumentParser(description="AegisUSB: Professional USB Forensic Scanner")
+    parser = argparse.ArgumentParser(
+        description="AegisUSB: Professional USB Forensic Scanner",
+        epilog="Author: Soumit Santra | License: MIT",
+    )
+    parser.add_argument("--version", action="version", version=f"AegisUSB v{__version__} (Author: {__author__})")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
     parser.add_argument("-j", "--json", action="store_true", help="Output raw JSON data")
     parser.add_argument("-m", "--monitor", action="store_true", help="Real-time hardware monitoring mode")

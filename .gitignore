@@ -1,7 +1,7 @@
 
 # Python
 
-**pycache**/
+__pycache__/
 *.py[cod]
 *$py.class
 *.so
@@ -48,6 +48,7 @@ Thumbs.db
 .env
 .env.*
 .env.local
+!.env.example
 
 # API keys / secrets
 
@@ -75,6 +76,10 @@ exports/
 
 artifacts/
 evidence/
+quarantine/
+cases/
+case_manifest.json
+baseline.json
 
 # YARA compiled rules
 
